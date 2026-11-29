@@ -283,7 +283,7 @@ const ESTIMATED_TOTAL = 1400;
 // major=floor(N/100), minor=floor(N/10)%10, patch=N%10 (ex. 243 → 2.4.3, 250 → 2.5.0).
 // À incrémenter manuellement à chaque commit (= git rev-list --count HEAD après le commit).
 // ⚠ Les commits automatiques de la GitHub Action (data/) gonflent aussi N — un par jour.
-const APP_VERSION = '13.21.261';
+const APP_VERSION = '13.21.262';
 
 // ════════════════════════════════════════════════
 // PKCE
@@ -3615,6 +3615,15 @@ const SYNC_ARTIST_TTL = 7 * 24 * 60 * 60 * 1000;
 // Écart minimal entre deux requêtes de scan : les pistes d'une discographie partaient en
 // rafale, sans pause, et la rafale suffit à déclencher le 429 de Spotify (fenêtre ~30 s).
 const SCAN_REQ_GAP_MS = 400;
+// Mode de scraping (préférence d'appareil, hors sauvegarde), basculé par le bouton à gauche
+// de « Lancer / Recommencer » (`ScrapeModeBtn`) et relu à CHAQUE requête (`quotaGet`) :
+// - 'slow' (absent = slow) : 🐢 Lent = une requête de scan = une unité, `SCAN_REQ_GAP_MS`
+//   entre deux, arrêt en plein artiste au quota.
+// - 'fast' : ⚡ Violent = ancien comptage (13.21.257) : seules les pages d'ALBUMS comptent,
+//   pistes hors quota et sans pause ; l'artiste en cours est fini avant l'arrêt (test en tête
+//   de boucle). ⚠ Bien plus de requêtes réelles que le compteur : risque de 429 (24 h).
+const SCRAPE_MODE_LS = 'spotifyplus_scrape_mode';
+const scrapeModeFast = () => lsGet(SCRAPE_MODE_LS) === 'fast';
 // Une release_date Spotify a une précision variable : 'day' ("2026-05-10"), 'month'
 // ("2026-05") ou 'year' ("2026"). new Date("2026") → 1er janvier : une nouveauté datée à
 // l'année seule passait alors SOUS le cutoff (ex. 2026-03-15) et était ratée. On considère
@@ -4880,10 +4889,14 @@ function StoreProvider({ children }) {
       // ⚠ Toute requête d'un scan d'artiste passe ici : UNE requête = UNE unité du quota des 24 h
       // (cf. FIRST_SCRAPE_MAX_PAGES). Refusée AVANT de partir si le quota est atteint ⇒
       // `SYNC_QUOTA_STOP`, même en plein artiste. Comptée même en échec : elle est partie.
+      // ⚡ Violent (`scrapeModeFast`) : `tracks` = page de pistes, partie sans être comptée ;
+      // aucun arrêt ni pause ici, le quota n'est testé qu'en tête de boucle d'artiste.
       let lastScanReq = 0;
-      const quotaGet = async (url) => {
-        if (dailyCount >= QUOTA_MAX) throw new Error('SYNC_QUOTA_STOP');
-        const gap = lastScanReq + SCAN_REQ_GAP_MS - Date.now();
+      const quotaGet = async (url, tracks = false) => {
+        const fast = scrapeModeFast();
+        if (fast && tracks) return apiGetSafe(url);
+        if (!fast && dailyCount >= QUOTA_MAX) throw new Error('SYNC_QUOTA_STOP');
+        const gap = fast ? 0 : lastScanReq + SCAN_REQ_GAP_MS - Date.now();
         if (gap > 0) await sleep(gap);
         try { return await apiGetSafe(url); }
         finally {
@@ -5154,12 +5167,12 @@ function StoreProvider({ children }) {
               if (albumsDone.has(album.id)) continue;   // traitée avant l'interruption : déjà en base
               const rDate = new Date(album.release_date);
 
-              const tracksData = await quotaGet(`https://api.spotify.com/v1/albums/${album.id}/tracks?limit=50`);
+              const tracksData = await quotaGet(`https://api.spotify.com/v1/albums/${album.id}/tracks?limit=50`, true);
               // 50 = plafond de l'endpoint : une édition deluxe / une compilation plus longue
               // perdait tout ce qui suit la 50e piste. `next` déroulé (plafonné), chaque page
               // comptée au quota. ⚠ Coupé ici : la sortie n'est pas notée faite ⇒ reprise entière.
               for (let tp = 0, nx = tracksData?.items?.length ? tracksData.next : null; nx && tp < ALBUM_TRACK_PAGES_MAX; tp++) {
-                const more = await quotaGet(nx);
+                const more = await quotaGet(nx, true);
                 if (!more?.items?.length) break;
                 tracksData.items.push(...more.items);
                 nx = more.next || null;
@@ -27534,6 +27547,7 @@ function DateRangePanel({ compact=false }) {
       )}
 
       <div style={{ display:'flex', gap: compact?8:6 }}>
+        <ScrapeModeBtn compact={compact} />
         <button onClick={onLancer} disabled={s.scraping || anyBlock}
           style={{ flex:2, background: hasResume ? '#2a1a1a' : C.accent, border: hasResume ? '1px solid #5a2a2a' : 'none', borderRadius:6, padding: compact?'8px 0':'7px 0', cursor: (s.scraping || anyBlock)?'default':'pointer', color: hasResume ? '#c05050' : '#000', fontSize:11, fontWeight:700, opacity: (s.scraping || anyBlock)?0.6:1 }}>
           {s.scraping ? '▶ En cours…' : hasResume ? '↺ Recommencer la synchro de 0' : '▶ Lancer la synchronisation'}
@@ -27546,6 +27560,23 @@ function DateRangePanel({ compact=false }) {
         )}
       </div>
     </div>
+  );
+}
+
+// Bascule 🐢 Lent / ⚡ Violent (cf. SCRAPE_MODE_LS) : effet immédiat, même en plein scraping.
+function ScrapeModeBtn({ compact=false }) {
+  const [fast, setFast] = useState(scrapeModeFast);
+  const toggle = () => {
+    const next = !fast;
+    lsSet(SCRAPE_MODE_LS, next ? 'fast' : 'slow');
+    setFast(next);
+  };
+  const col = fast ? '#e0663a' : C.accent;
+  return (
+    <button onClick={toggle} aria-pressed={fast}
+      style={{ flex:1, background:`${col}18`, border:`1px solid ${col}55`, borderRadius:6, padding: compact?'8px 0':'7px 0', cursor:'pointer', color:col, fontSize:11, fontWeight:700 }}>
+      {fast ? '⚡ Scrapping Violent' : '🐢 Scrapping Lent'}
+    </button>
   );
 }
 
@@ -32795,6 +32826,11 @@ const APROPOS_COLORS = { general:'#b06cf5', modules:'#8a7bf5', auth:'#5a9bff', a
 // ⚠ À TENIR À JOUR À CHAQUE COMMIT qui bumpe APP_VERSION : ajouter l'entrée en tête (même
 // `v` que APP_VERSION) et retirer la 6e. Texte pour l'utilisateur, pas le détail technique.
 const RELEASE_NOTES = [
+  { v:'13.21.262', date:'2026-11-29', title:'🎵 Scrapping Lent ou Violent', items:[
+    'Musique → ⚙ Scraping : nouveau bouton à gauche de « Lancer » pour choisir 🐢 Scrapping Lent ou ⚡ Scrapping Violent.',
+    'Lent (par défaut) : chaque requête compte dans le quota de 100, avec une pause entre deux, comme jusqu’ici.',
+    'Violent : l’ancienne façon, seules les pages d’albums comptent et les titres partent sans pause. Plus rapide, mais Spotify peut bloquer 24 h (429).',
+  ] },
   { v:'13.21.261', date:'2026-11-25', title:'🔄 Réinitialiser le quota lève aussi le blocage 429', items:[
     'À propos → 🔄 Réinitialiser le quota 24h efface aussi le blocage de 24 h posé par un 429 Spotify : synchro, lecteur et lecture d’un titre repartent tout de suite.',
     'Le bouton affiche « bloqué » pendant un blocage 429 comme pendant un quota atteint.',
@@ -32811,10 +32847,6 @@ const RELEASE_NOTES = [
   { v:'13.21.258', date:'2026-11-22', title:'🎵 Scraping : quota au plus juste', items:[
     'Le quota de 100 compte maintenant chaque requête envoyée à Spotify, titres compris : il ne se fait plus doubler par un 429.',
     'Quota atteint en plein artiste : le scan s’arrête net et reprend plus tard exactement où il en était, sans relire ce qui est déjà fait.',
-  ] },
-  { v:'13.21.257', date:'2026-11-20', title:'🔴 Défilement : la pause tient', items:[
-    'En mode Voiture Défilement (5, 10 ou 15 s), ⏸ met vraiment la musique en pause : elle ne repart plus toute seule.',
-    'Le défilement reprend dès que tu relances la lecture, depuis l’app ou depuis Spotify.',
   ] },
 ];
 
