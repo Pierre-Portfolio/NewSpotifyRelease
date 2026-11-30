@@ -283,7 +283,7 @@ const ESTIMATED_TOTAL = 1400;
 // major=floor(N/100), minor=floor(N/10)%10, patch=N%10 (ex. 243 → 2.4.3, 250 → 2.5.0).
 // À incrémenter manuellement à chaque commit (= git rev-list --count HEAD après le commit).
 // ⚠ Les commits automatiques de la GitHub Action (data/) gonflent aussi N — un par jour.
-const APP_VERSION = '13.21.264';
+const APP_VERSION = '13.21.265';
 
 // ════════════════════════════════════════════════
 // PKCE
@@ -1328,7 +1328,7 @@ function gdriveBlobForget(fileId) {
 // (www.googleapis.com déjà autorisé pour la sauvegarde Drive).
 // ════════════════════════════════════════════════
 const ACTIFS_LS      = 'spotifyplus_actifs';        // cache { fetched_at, file, months, totals, gains, pyr, depense, immo }
-const ACTIFS_FILE_LS = 'spotifyplus_actifs_file';   // fichier trouvé { id, name, mimeType, modifiedTime }
+const ACTIFS_FILE_LS = 'spotifyplus_actifs_file';   // ancien cache de l'id du classeur : n'est plus lu, effacé (cf. `actifsFindFile`)
 const ACTIFS_TTL     = 6 * 3600 * 1000;             // re-fetch auto au-delà de 6h
 // ⚠ Version du FORMAT du cache, à incrémenter dès qu'une valeur change d'unité ou de sens
 // (v2 : pourcentages rangés en fraction, cf. `actifsPct` ; v3 : classeur .xlsx, clés de
@@ -1460,6 +1460,9 @@ function actifsNorm(h) {
 // ⚠ Gabarit du classeur .xlsx (oct. 2026) : les trois « Liberté » et les rendements ont
 // été RENOMMÉS (sans rendement / taux fixe / taux réel ; rendement fixe / réel 12 mois) —
 // un ancien en-tête ne matche plus rien et sa clé reste simplement absente.
+// Une valeur TABLEAU = plusieurs noms acceptés, le premier présent gagne (`actifsCol`) : le
+// classeur de nov. 2026 a renommé Capital actuel → Capital financier, Épargne lissée →
+// Épargne retenue, Rendement réel 12 mois → « … du capital financier ».
 const ACTIFS_FIELDS = {
   brut:'patrimoine brut', net:'patrimoine net', horsImmo:'total hors immo',
   physique:'physique', numerique:'numerique',
@@ -1470,10 +1473,10 @@ const ACTIFS_FIELDS = {
   pyrMatelas:'matelas securite', pyrImmo:'immobilier', pyrEtf:'etf / actions',
   pyrCrypto:'crypto', pyrGold:'gold', pyrExotique:'exotique',
   gainMoyen:'gain mensuel moyen',
-  capital:'capital actuel (c)', cible:'capital cible (t)',
-  epargne:'epargne (s)', epargneLisse:"epargne lisse (s')",
+  capital:['capital financier (c)', 'capital actuel (c)'], cible:'capital cible (t)',
+  epargne:'epargne (s)', epargneLisse:["epargne retenue (s' 12 derniers mois)", "epargne lisse (s')"],
   rendFixe:'rendement fixe (r)', rendMois:"rendement (r'')", rendMoy:"rendement (r')",
-  rendement:"rendement reel 12 mois (r'')",
+  rendement:["rendement reel 12 mois du capital financier (r'')", "rendement reel 12 mois (r'')"],
   libSans:'liberte (sans rendement)', libFixe:'liberte (taux fixe)', libReel:'liberte (taux reel)',
   immoRembourse:'capital rembourse (immo)', loyerEvite:'loyer evite', gImmo:'simmo',
   poids:'poids',
@@ -1516,10 +1519,12 @@ const ACTIFS_EXO = [
 ];
 // Gain du mois PAR ACTIF (colonnes « sLivretA … sAutres » : variation de valeur, achats et
 // ventes du mois retirés) — leur somme est « Gain mensuel Moyen ». [clé, libellé, en-tête]
+// ⚠ Pas de Mobilier : sa colonne « sMobi (exclu) » est hors de la somme du classeur
+// (`SUM(CD:CH)+SUM(CJ:CO)`, CI sautée) ; la lire ferait dépasser le total par les barres.
 const ACTIFS_GAINS = [
   ['gLivretA','📗 Livret A','slivreta'], ['gCel','🏠 CEL','scel'],
   ['gEtoro','📊 eToro','setoro'], ['gTradeRep','📊 TradeRepublic','straderep'],
-  ['gBinance','🪙 Binance','sbinance'], ['gMobilier','🛋 Mobilier','smobi'],
+  ['gBinance','🪙 Binance','sbinance'],
   ['gMetaux','🥇 Métaux','smetaux'], ['gVoiture','🚗 Voiture','svoiture'],
   ['gOrdi','💻 Ordi','sordi'], ['gDisplate','🖼 Displate','sdisplate'],
   ['gCartes','🃏 Cartes','scarte'], ['gAutres','🧸 Autres','sautres'],
@@ -1581,7 +1586,8 @@ function actifsParseRows(rows) {
   if (!rows || rows.length < 2) return null;
   const header = (rows[0] || []).map(actifsNorm);
   const col = {};
-  for (const k in ACTIFS_FIELDS) col[k] = header.indexOf(ACTIFS_FIELDS[k]);
+  const actifsCol = h => { for (const x of [].concat(h)) { const i = header.indexOf(x); if (i >= 0) return i; } return -1; };
+  for (const k in ACTIFS_FIELDS) col[k] = actifsCol(ACTIFS_FIELDS[k]);
   for (const [k,, h] of ACTIFS_COMPTES)   col[k] = header.indexOf(h);
   for (const [k,, h] of ACTIFS_PHYSIQUES) col[k] = header.indexOf(h);
   for (const [k,, h] of ACTIFS_GAINS)     col[k] = header.indexOf(h);
@@ -1919,7 +1925,7 @@ async function xlsxParse(buf) {
 async function actifsDriveQuery(token, q, fields) {
   const res = await fetch(
     `https://www.googleapis.com/drive/v3/files?q=${encodeURIComponent(q)}&fields=${encodeURIComponent(fields)}&pageSize=10&orderBy=${encodeURIComponent('modifiedTime desc')}`,
-    { headers: { Authorization: `Bearer ${token}` } });
+    { headers: { Authorization: `Bearer ${token}` }, cache: 'no-store' });
   if (res.status === 401) { gdriveLogout(); throw new Error('AUTH'); }
   if (res.status === 403) throw new Error('SCOPE');
   if (!res.ok) throw new Error('HTTP ' + res.status);
@@ -1930,14 +1936,15 @@ async function actifsDriveQuery(token, q, fields) {
 // dans le Drive), à défaut le contenu d'un dossier « finance », à défaut les classeurs récents
 // filtrés sur le nom. Classement : nom exact « Finance » / « Finance.xlsx » d'abord, un nom
 // contenant « old » en dernier, puis le plus récemment modifié — c'est lui qui gagne quand
-// l'ancien Google Sheets et le nouveau .xlsx cohabitent. Résultat caché (1 seule recherche).
-// ⚠ Une entrée de cache SANS `mimeType` date d'avant le .xlsx (elle pointe l'ancien Google
-// Sheets) : elle est ignorée, sinon le Hub continuerait de lire le vieux classeur.
+// l'ancien Google Sheets et le nouveau .xlsx cohabitent.
+// ⚠ Recherche REFAITE à chaque téléchargement, jamais d'id gardé : un Finance.xlsx remplacé
+// par un nouvel import (autre id) part dans la corbeille, où il reste TÉLÉCHARGEABLE par son
+// id — le Hub relisait alors l'ancien classeur (mois précédent) sans aucune erreur. Seule la
+// recherche (`trashed=false`) voit le fichier courant. Une requête de plus pour 1,7 Mo lus.
 // ⚠ « Old_Finance » : pour Drive, « name contains 'Finance' » cherche un MOT qui commence
 // par « Finance » — collé derrière un « _ », il n'est pas trouvé. D'où le dernier repli.
 async function actifsFindFile(token) {
-  const cached = lsGet(ACTIFS_FILE_LS) || null;
-  if (cached) { try { const f = JSON.parse(cached); if (f && f.id && f.mimeType) return f; } catch {} }
+  try { localStorage.removeItem(ACTIFS_FILE_LS); } catch {}
   const KINDS = `(mimeType='${ACTIFS_MIME_SHEET}' or mimeType='${ACTIFS_MIME_XLSX}')`;
   const F = 'files(id,name,mimeType,modifiedTime)';
   const seen = new Map();
@@ -1955,7 +1962,6 @@ async function actifsFindFile(token) {
   const rank = f => /^finance(\.xlsx)?$/i.test(String(f.name).trim()) ? 0 : /old/i.test(f.name) ? 2 : 1;
   const file = [...seen.values()].sort((a, b) =>
     rank(a) - rank(b) || String(b.modifiedTime || '').localeCompare(String(a.modifiedTime || '')))[0] || null;
-  if (file) try { localStorage.setItem(ACTIFS_FILE_LS, JSON.stringify(file)); } catch {}
   return file;
 }
 
@@ -2007,48 +2013,39 @@ function actifsNotNativeMsg(code) {
 // est gardée `ACTIFS_WB_TTL` en mémoire. `force` (↻) la renouvelle, sauf si elle a moins de
 // `ACTIFS_WB_FRESH` : ↻ déclenche aussi la synchro Collection, qui ne doit pas re-télécharger
 // trois fois le même fichier.
+// ⚠ Seul un téléchargement lui-même FORCÉ est réutilisé par `force` : sinon ↻ cliqué juste
+// après l'ouverture du module rendait le téléchargement automatique déjà en cours.
 // Erreurs typées : AUTH / SCOPE / NOTFOUND / NOTNATIVE:… / XLSX (fichier illisible) /
 // XLSXDEC (navigateur sans DecompressionStream).
 const ACTIFS_WB_TTL   = 5 * 60 * 1000;
 const ACTIFS_WB_FRESH = 20 * 1000;
-let _actifsWb = null;                                // { at, p: Promise<{ file, wb }> }
+let _actifsWb = null;                                // { at, p: Promise<{ file, wb }>, forced }
 function actifsWorkbook(force) {
   const age = _actifsWb ? Date.now() - _actifsWb.at : Infinity;
-  if (_actifsWb && (force ? age < ACTIFS_WB_FRESH : age < ACTIFS_WB_TTL)) return _actifsWb.p;
-  const p = actifsWorkbookLoad(force);
-  _actifsWb = { at: Date.now(), p };
+  if (_actifsWb && (force ? _actifsWb.forced && age < ACTIFS_WB_FRESH : age < ACTIFS_WB_TTL)) return _actifsWb.p;
+  const p = actifsWorkbookLoad();
+  _actifsWb = { at: Date.now(), p, forced: !!force };
   p.catch(() => { if (_actifsWb && _actifsWb.p === p) _actifsWb = null; });
   return p;
 }
-async function actifsWorkbookLoad(force) {
+// ⚠ `cache:'no-store'` : le classeur garde la même URL d'une version à l'autre, une copie du
+// cache HTTP du navigateur rendrait l'ancienne version.
+// `modifiedTime` vient de la recherche, faite juste avant : c'est lui qui dit si le classeur a
+// changé (synchro Collection).
+async function actifsWorkbookLoad() {
   const token = gdriveToken();
   if (!token) throw new Error('AUTH');
-  if (force) try { localStorage.removeItem(ACTIFS_FILE_LS); } catch {}
-  let file = await actifsFindFile(token);
+  const file = await actifsFindFile(token);
   if (!file) throw await actifsNoFileError(token);
-  const auth = { headers: { Authorization: `Bearer ${token}` } };
-  const dl = f => fetch(f.mimeType === ACTIFS_MIME_SHEET
-    ? `https://www.googleapis.com/drive/v3/files/${f.id}/export?mimeType=${encodeURIComponent(ACTIFS_MIME_XLSX)}`
-    : `https://www.googleapis.com/drive/v3/files/${f.id}?alt=media`, auth);
-  let res = await dl(file);
-  if (res.status === 404) {            // id caché périmé (fichier déplacé/supprimé) → re-recherche
-    try { localStorage.removeItem(ACTIFS_FILE_LS); } catch {}
-    file = await actifsFindFile(token);
-    if (!file) throw await actifsNoFileError(token);
-    res = await dl(file);
-  }
+  const res = await fetch(file.mimeType === ACTIFS_MIME_SHEET
+    ? `https://www.googleapis.com/drive/v3/files/${file.id}/export?mimeType=${encodeURIComponent(ACTIFS_MIME_XLSX)}`
+    : `https://www.googleapis.com/drive/v3/files/${file.id}?alt=media`,
+    { headers: { Authorization: `Bearer ${token}` }, cache: 'no-store' });
   if (res.status === 401) { gdriveLogout(); throw new Error('AUTH'); }
   if (res.status === 403) throw new Error('SCOPE');
   if (!res.ok) throw new Error('HTTP ' + res.status);
   const wb = await xlsxParse(await res.arrayBuffer());
-  // ⚠ `modifiedTime` RELU à chaque fois : celui d'`ACTIFS_FILE_LS` date de la recherche du
-  // fichier, et c'est lui qui dit si le classeur a changé (synchro Collection).
-  let mt = file.modifiedTime || null;
-  try {
-    const r = await fetch(`https://www.googleapis.com/drive/v3/files/${file.id}?fields=modifiedTime`, auth);
-    if (r.ok) mt = (await r.json()).modifiedTime || mt;
-  } catch {}
-  return { file: { id: file.id, name: file.name, mimeType: file.mimeType, modifiedTime: mt }, wb };
+  return { file: { id: file.id, name: file.name, mimeType: file.mimeType, modifiedTime: file.modifiedTime || null }, wb };
 }
 
 // Fetch complet : classeur → onglet « Actif » (à défaut le 1er) → parse → cache.
@@ -32822,6 +32819,11 @@ const APROPOS_COLORS = { general:'#b06cf5', modules:'#8a7bf5', auth:'#5a9bff', a
 // ⚠ À TENIR À JOUR À CHAQUE COMMIT qui bumpe APP_VERSION : ajouter l'entrée en tête (même
 // `v` que APP_VERSION) et retirer la 6e. Texte pour l'utilisateur, pas le détail technique.
 const RELEASE_NOTES = [
+  { v:'13.21.265', date:'2026-11-30', title:'💰 Finance : le classeur à jour', items:[
+    '↻ Actualiser lit de nouveau le Finance.xlsx actuel : l’ancien, envoyé à la corbeille quand tu l’as remplacé, n’est plus relu (il donnait le mois précédent).',
+    'Les colonnes renommées du classeur sont relues : Capital financier, Épargne retenue, Rendement réel 12 mois.',
+    'Les gains par actif suivent le classeur : Mobilier (« sMobi (exclu) ») n’y figure plus.',
+  ] },
   { v:'13.21.264', date:'2026-11-29', title:'🐢 Scrapping Lent : 100 artistes', items:[
     'Les deux modes s’arrêtent maintenant au quota de 100 artistes, comme avant : un artiste connu compte 1, son premier scan compte une unité par page d’albums.',
     'L’artiste en cours est toujours fini avant l’arrêt.',
@@ -32838,10 +32840,6 @@ const RELEASE_NOTES = [
   { v:'13.21.261', date:'2026-11-25', title:'🔄 Réinitialiser le quota lève aussi le blocage 429', items:[
     'À propos → 🔄 Réinitialiser le quota 24h efface aussi le blocage de 24 h posé par un 429 Spotify : synchro, lecteur et lecture d’un titre repartent tout de suite.',
     'Le bouton affiche « bloqué » pendant un blocage 429 comme pendant un quota atteint.',
-  ] },
-  { v:'13.21.260', date:'2026-11-24', title:'🚫 429 Spotify : 24 h sans aucune requête', items:[
-    'Dès que Spotify répond « trop de requêtes » (429), l’app ne lui envoie plus rien pendant 24 h : scraping, lecteur, mode Voiture, lecture d’un titre compris.',
-    'Le 🔴 Défilement du mode Voiture se coupe tout seul à ce moment-là.',
   ] },
 ];
 
@@ -44042,9 +44040,9 @@ function MesActifsPanel() {
               </div>
             </div>
           )}
-          <ActifKV label="Capital actuel" value={fmtEur(latest.capital, 0)} />
+          <ActifKV label="Capital financier" value={fmtEur(latest.capital, 0)} />
           <ActifKV label="Capital cible" value={fmtEur(latest.cible, 0)} />
-          {latest.epargneLisse != null && <ActifKV label="Épargne lissée / an" value={fmtEur(latest.epargneLisse, 0)} />}
+          {latest.epargneLisse != null && <ActifKV label="Épargne retenue / an" value={fmtEur(latest.epargneLisse, 0)} />}
           {latest.gainMoyen != null && <ActifKV label="Gain mensuel moyen" value={fmtEurSigned(latest.gainMoyen)} color={latest.gainMoyen >= 0 ? FIN_UP : FIN_DOWN} />}
           {latest.rendement != null && <ActifKV label="Rendement réel (12 mois)" value={(latest.rendement * 100).toFixed(2) + ' %'} />}
           {latest.rendFixe != null && <ActifKV label="Rendement fixe (hypothèse)" value={(latest.rendFixe * 100).toFixed(2) + ' %'} />}
