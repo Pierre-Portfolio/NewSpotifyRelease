@@ -283,7 +283,7 @@ const ESTIMATED_TOTAL = 1400;
 // major=floor(N/100), minor=floor(N/10)%10, patch=N%10 (ex. 243 → 2.4.3, 250 → 2.5.0).
 // À incrémenter manuellement à chaque commit (= git rev-list --count HEAD après le commit).
 // ⚠ Les commits automatiques de la GitHub Action (data/) gonflent aussi N — un par jour.
-const APP_VERSION = '13.21.266';
+const APP_VERSION = '13.21.267';
 
 // ════════════════════════════════════════════════
 // PKCE
@@ -2954,6 +2954,9 @@ async function initDB() {
   // '' = aucun titre liké, NULL = jamais rempli. Jamais régressés à la restauration.
   try { _db.run("ALTER TABLE artists_scraped ADD COLUMN last_release_date TEXT"); } catch {}
   try { _db.run("ALTER TABLE artists_scraped ADD COLUMN last_liked_at TEXT"); } catch {}
+  // `liked_count` = titres likés de l'artiste, réécrit à CHAQUE 🔀 Delta (`artistsApplyLikedCount`) ;
+  // NULL = jamais rempli.
+  try { _db.run("ALTER TABLE artists_scraped ADD COLUMN liked_count INTEGER"); } catch {}
   // Ligne SANS nom (antérieure à la colonne `name`) ou introuvable : compte Spotify supprimé
   // (demande utilisateur : « tu tej »). Un artiste encore suivi revient avec son nom au
   // prochain début de boucle (`INSERT OR IGNORE` depuis /me/following).
@@ -3194,6 +3197,7 @@ function loadArtistsFromDB() {
       // null = inconnu (jamais rempli) ; '' = aucune sortie / aucun like (voir initDB)
       lastReleaseDate:  r.last_release_date ?? null,
       lastLikedAt:      r.last_liked_at ?? null,
+      likedCount:       r.liked_count ?? null,
     };
   });
 }
@@ -28634,7 +28638,7 @@ function buildBackup() {
   try { stats = dbGet("SELECT * FROM stats WHERE id = 1"); } catch {}
   try {
     artists = dbAll(
-      "SELECT spotify_id, name, last_scraped_at, scan_count, total_tracks_added, last_release_count, last_scan_status, following, last_release_date, last_liked_at FROM artists_scraped ORDER BY last_scraped_at DESC"
+      "SELECT spotify_id, name, last_scraped_at, scan_count, total_tracks_added, last_release_count, last_scan_status, following, last_release_date, last_liked_at, liked_count FROM artists_scraped ORDER BY last_scraped_at DESC"
     );
   } catch {}
   // Musique : TOUTES les pistes (feed en attente `listened=0` + historique `listened=1`),
@@ -29199,6 +29203,7 @@ function applyBackup(data) {
     if (!a.name || !String(a.name).trim() || a.last_scan_status === 'gone') continue;
     const relD = typeof a.last_release_date === 'string' ? a.last_release_date.slice(0, 10) : null;
     const likD = typeof a.last_liked_at === 'string' ? a.last_liked_at.slice(0, 10) : null;
+    const likN = Number.isFinite(a.liked_count) && a.liked_count >= 0 ? Math.floor(a.liked_count) : null;
     try {
       dbRun(
         // ⚠ `following` au MIN et non au MAX : un désabonnement est une DÉCISION, la perdre
@@ -29206,8 +29211,8 @@ function applyBackup(data) {
         // autant — un scan complet qui le revoit dans /me/following repose 1. Une sauvegarde
         // d'avant 13.4.7 n'a pas le champ ⇒ 1 ⇒ MIN() garde la valeur locale.
         // ⚠ Dates du Tri au MAX, en gardant la valeur connue (MAX(x, NULL) = NULL en SQLite).
-        `INSERT INTO artists_scraped (spotify_id, last_scraped_at, name, last_release_count, total_tracks_added, last_scan_status, scan_count, following, last_release_date, last_liked_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `INSERT INTO artists_scraped (spotify_id, last_scraped_at, name, last_release_count, total_tracks_added, last_scan_status, scan_count, following, last_release_date, last_liked_at, liked_count)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(spotify_id) DO UPDATE SET
            last_scraped_at    = MAX(last_scraped_at, excluded.last_scraped_at),
            name               = COALESCE(name, excluded.name),
@@ -29220,10 +29225,11 @@ function applyBackup(data) {
                                      ELSE MAX(last_release_date, excluded.last_release_date) END,
            last_liked_at      = CASE WHEN excluded.last_liked_at IS NULL THEN last_liked_at
                                      WHEN last_liked_at IS NULL THEN excluded.last_liked_at
-                                     ELSE MAX(last_liked_at, excluded.last_liked_at) END`,
+                                     ELSE MAX(last_liked_at, excluded.last_liked_at) END,
+           liked_count        = COALESCE(liked_count, excluded.liked_count)`,   // photo du dernier Delta : le local gagne
         [a.spotify_id, a.last_scraped_at, a.name || null, a.last_release_count || 0,
          a.total_tracks_added || 0, a.last_scan_status || null, a.scan_count || 0,
-         a.following === 0 ? 0 : 1, relD, likD]
+         a.following === 0 ? 0 : 1, relD, likD, likN]
       );
       artistsRestored++;
     } catch {}
@@ -32835,6 +32841,10 @@ const APROPOS_COLORS = { general:'#b06cf5', modules:'#8a7bf5', auth:'#5a9bff', a
 // ⚠ À TENIR À JOUR À CHAQUE COMMIT qui bumpe APP_VERSION : ajouter l'entrée en tête (même
 // `v` que APP_VERSION) et retirer la 6e. Texte pour l'utilisateur, pas le détail technique.
 const RELEASE_NOTES = [
+  { v:'13.21.267', date:'2026-12-02', title:'🔢 Tri des Following : nombre de likes', items:[
+    'Nouveau collapse 🔢 Nbr de musiques likées : chaque artiste suivi avec son nombre de titres likés, du moins liké au plus liké, puis par ordre alphabétique.',
+    'Les nombres sont mis à jour à chaque analyse 🔀 Delta.',
+  ] },
   { v:'13.21.266', date:'2026-12-02', title:'🧹 Artistes suivis : tri des abonnements', items:[
     'Les artistes sans nom ou introuvables (compte Spotify supprimé) sont retirés de la liste, avec le bouton Identifier.',
     'Le filtre est une liste déroulante. Nouveau choix 🧹 Tri des Following : 🕰 Dernier son (aucune sortie depuis N ans) et ❤ Dernier son liké (aucun like depuis N ans).',
@@ -32854,11 +32864,6 @@ const RELEASE_NOTES = [
   ] },
   { v:'13.21.263', date:'2026-11-29', title:'🛠️ Scraping : plus de plantage', items:[
     'Ouvrir ⚙ Scraping dans Musique ne fait plus planter la page (bug du nouveau bouton 🐢 Lent / ⚡ Violent).',
-  ] },
-  { v:'13.21.262', date:'2026-11-29', title:'🎵 Scrapping Lent ou Violent', items:[
-    'Musique → ⚙ Scraping : nouveau bouton à gauche de « Lancer » pour choisir 🐢 Scrapping Lent ou ⚡ Scrapping Violent.',
-    'Lent (par défaut) : chaque requête compte dans le quota de 100, avec une pause entre deux, comme jusqu’ici.',
-    'Violent : l’ancienne façon, seules les pages d’albums comptent et les titres partent sans pause. Plus rapide, mais Spotify peut bloquer 24 h (429).',
   ] },
 ];
 
@@ -67386,6 +67391,10 @@ function ArtistsTriPanel({ artists, onUnfollow, canFollow, offline, reloadArtist
     return { old: old.sort(byOld), unknown };
   }, [pool, likCut]);
   const likFilled = lik.unknown < pool.length;
+  // 🔢 Nbr de musiques likées : croissant, puis A→Z (rempli à chaque 🔀 Delta).
+  const cntRows = React.useMemo(() => pool.filter(a => a.likedCount != null)
+    .map(a => ({ a, n: a.likedCount, when: a.likedCount ? `${a.likedCount} titre${a.likedCount > 1 ? 's' : ''} liké${a.likedCount > 1 ? 's' : ''}` : 'aucun titre liké' }))
+    .sort((x, y) => x.n - y.n || x.a.name.localeCompare(y.a.name, 'fr', { sensitivity:'base' })), [pool]);
 
   const rowProps = { onUnfollow, canFollow, reloadArtists };
   const note = { fontSize:10, color:C.dim, fontFamily:'DM Mono,monospace', lineHeight:1.5 };
@@ -67424,6 +67433,16 @@ function ArtistsTriPanel({ artists, onUnfollow, canFollow, offline, reloadArtist
               <TriList rows={lik.old} empty={`Aucun artiste suivi sans like depuis ${likYears} an${likYears > 1 ? 's' : ''}.`} {...rowProps} />
             </>
           )}
+        </div>
+      </StatsCollapse>
+      <StatsCollapse defaultOpen={false} color="#f5813c" title={<span>🔢 NBR DE MUSIQUES LIKÉES {cntRows.length ? cnt(cntRows.length) : null}</span>}>
+        <div style={{ display:'flex', flexDirection:'column', gap:8 }}>
+          {cntRows.length < pool.length && (
+            <div style={{ ...note, color: cntRows.length ? C.dim : '#e0a050' }}>
+              {cntRows.length ? `${pool.length - cntRows.length} artiste(s) sans info (suivis après la dernière analyse).` : 'Pas encore rempli : lance une analyse 🔀 Delta.'}
+            </div>
+          )}
+          <TriList rows={cntRows} empty="Aucun compte : lance une analyse 🔀 Delta." {...rowProps} />
         </div>
       </StatsCollapse>
     </div>
@@ -68019,6 +68038,20 @@ async function artistsApplyLastLiked(likedMap, capped, reloadArtists) {
     + (capped ? ` · ⚠ plafond de ${DELTA_LIKED_MAX} likés atteint, les artistes sans like récent sont laissés tels quels` : '') + '.';
 }
 
+// Écrit `liked_count` sur TOUTES les lignes d'artistes à chaque analyse (absent des likés ⇒ 0).
+// ⚠ Likés plafonnés (`DELTA_LIKED_MAX`) ⇒ comptes minorés, le compte-rendu le dit.
+async function artistsApplyLikedCount(likedMap, capped) {
+  if (!likedMap) return '';
+  try {
+    dbAll("SELECT spotify_id, liked_count FROM artists_scraped").forEach(r => {
+      const n = likedMap.get(r.spotify_id)?.count || 0;
+      if ((r.liked_count ?? null) !== n) dbRun("UPDATE artists_scraped SET liked_count = ? WHERE spotify_id = ?", [n, r.spotify_id]);
+    });
+    await saveDB();
+  } catch { return '⚠ Base locale indisponible : « Nbr de musiques likées » n\'a pas été rempli.'; }
+  return capped ? `⚠ Nbr de musiques likées : plafond de ${DELTA_LIKED_MAX} likés atteint, comptes minorés.` : '';
+}
+
 async function deltaRun(reloadArtists) {
   if (_delta.state === 'loading') return;
   deltaSet({ state:'loading', progress:'Démarrage…', err:'', folSync:'', likFill:'' });
@@ -68026,7 +68059,10 @@ async function deltaRun(reloadArtists) {
     const fol = {};
     const d = await deltaScan(p => deltaSet({ progress: p }), fol);
     const folSync = await deltaFollowSync(fol.list, fol.meta, reloadArtists);
-    const likFill = deltaFillLikedOn() ? await artistsApplyLastLiked(fol.liked, fol.likedCapped, reloadArtists) : '';
+    const likCnt  = await artistsApplyLikedCount(fol.liked, fol.likedCapped);
+    const likFill = [deltaFillLikedOn() ? await artistsApplyLastLiked(fol.liked, fol.likedCapped, reloadArtists) : '', likCnt]
+      .filter(Boolean).join(' ');
+    try { reloadArtists(); } catch {}   // `liked_count` vient d'être réécrit
     deltaSet({ state:'ok', data:d, cached: deltaCacheSave(d), progress:'', folSync, likFill });
     smSnapSave(d);   // 🎵 Musique Spotify : son instantané ne change QU'ICI
   } catch (e) {
