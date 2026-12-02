@@ -283,7 +283,7 @@ const ESTIMATED_TOTAL = 1400;
 // major=floor(N/100), minor=floor(N/10)%10, patch=N%10 (ex. 243 → 2.4.3, 250 → 2.5.0).
 // À incrémenter manuellement à chaque commit (= git rev-list --count HEAD après le commit).
 // ⚠ Les commits automatiques de la GitHub Action (data/) gonflent aussi N — un par jour.
-const APP_VERSION = '13.21.268';
+const APP_VERSION = '13.21.269';
 
 // ════════════════════════════════════════════════
 // PKCE
@@ -5140,12 +5140,22 @@ function StoreProvider({ children }) {
               saveArtistScan(albNext);   // liste payée : jamais relue si la suite est coupée
             }
             albNext = null;
+            // Premier scan coupé au plafond : Spotify range les albums AVANT les singles, les
+            // singles (souvent les sorties les plus récentes) n'ont donc pas été lus ⇒ leur page 1
+            // à part (une unité de quota). Sans elle, le scan suivant (cutoff = date de ce scan)
+            // ne les lirait jamais et `last_release_date` serait trop ancienne.
+            // ⚠ Après la boucle : une reprise (`resumed.cut`, `next` vide) passe aussi par ici.
+            if (firstScrape && albumsCut && albumsData?.items && !albItems.some(a => (a.album_group || a.album_type) === 'single')) {
+              const sp = await quotaGet(`https://api.spotify.com/v1/artists/${artist.id}/albums?include_groups=single&limit=10&market=FR`);
+              albumPages++;
+              if (sp?.items) albItems.push(...sp.items.filter(a => !albItems.some(b => b.id === a.id)));
+            }
           }
 
           // Le journal DIT ce que le premier scan a lu ; son coût en requêtes est donné en fin
           // d'artiste (« scan terminé »).
           if (firstScrape && albumsData?.items) {
-            const cut = albumsCut ? ` · ⚠ plafond de ${FIRST_SCRAPE_MAX_PAGES} pages atteint, sorties plus anciennes non lues` : '';
+            const cut = albumsCut ? ` · ⚠ plafond de ${FIRST_SCRAPE_MAX_PAGES} pages atteint, albums plus anciens non lus (derniers singles lus à part)` : '';
             log(`★ ${artist.name} · premier scan INTÉGRAL — ${albumsData.items.length} sortie(s) sur ${albumPages} page(s)${cut}`, 'info');
           }
 
@@ -5259,7 +5269,8 @@ function StoreProvider({ children }) {
 
             // Sortie la plus récente de la liste lue (scan incrémental : page 1 de chaque groupe,
             // déjà triée du plus récent au plus ancien) → `last_release_date` (🧹 Tri des Following).
-            const lastRel = albumsData.items.reduce((m, x) => (x?.release_date && x.release_date > m ? x.release_date : m), '') || null;
+            // Liste lue mais vide ⇒ '' (« aucune sortie »), jamais NULL (= inconnu, « à vérifier »).
+            const lastRel = albumsData.items.reduce((m, x) => (x?.release_date && x.release_date > m ? x.release_date : m), '');
             // Date de scan avancée UNIQUEMENT si la liste d'albums a bien été lue —
             // sinon la fenêtre de scan serait brûlée sans avoir rien scanné (sorties perdues à jamais)
             // UPSERT (et non INSERT OR REPLACE qui efface la ligne) : total_tracks_added et
@@ -32841,6 +32852,11 @@ const APROPOS_COLORS = { general:'#b06cf5', modules:'#8a7bf5', auth:'#5a9bff', a
 // ⚠ À TENIR À JOUR À CHAQUE COMMIT qui bumpe APP_VERSION : ajouter l'entrée en tête (même
 // `v` que APP_VERSION) et retirer la 6e. Texte pour l'utilisateur, pas le détail technique.
 const RELEASE_NOTES = [
+  { v:'13.21.269', date:'2026-12-02', title:'🕰 Dernier son : plus clair', items:[
+    'Dernier son dit combien d’artistes sont masqués parce qu’ils ont sorti un son récemment. Le choix « tout afficher » les liste tous avec leur date.',
+    'Un artiste sans aucune sortie est noté « aucune sortie » dès son scan, au lieu de rester à vérifier.',
+    'Premier scan d’un artiste à très grosse discographie : ses derniers singles sont maintenant lus aussi.',
+  ] },
   { v:'13.21.268', date:'2026-12-02', title:'🔀 Delta rejoint Artistes suivis', items:[
     'Le collapse 🔀 Delta de Musique est fusionné dans 🎤 Artistes suivis & Delta → 🧹 Tri des Following.',
     '🔀 Delta (en tête du Tri) : ▶ Analyser, la case ❤ Remplir Last son liké ?, les artistes suivis sans titre en playlist (⊘) et les non suivis présents chez toi (➕).',
@@ -32862,11 +32878,6 @@ const RELEASE_NOTES = [
     '↻ Actualiser lit de nouveau le Finance.xlsx actuel : l’ancien, envoyé à la corbeille quand tu l’as remplacé, n’est plus relu (il donnait le mois précédent).',
     'Les colonnes renommées du classeur sont relues : Capital financier, Épargne retenue, Rendement réel 12 mois.',
     'Les gains par actif suivent le classeur : Mobilier (« sMobi (exclu) ») n’y figure plus.',
-  ] },
-  { v:'13.21.264', date:'2026-11-29', title:'🐢 Scrapping Lent : 100 artistes', items:[
-    'Les deux modes s’arrêtent maintenant au quota de 100 artistes, comme avant : un artiste connu compte 1, son premier scan compte une unité par page d’albums.',
-    'L’artiste en cours est toujours fini avant l’arrêt.',
-    '🐢 Lent envoie les requêtes une par une avec 0,4 s entre deux. ⚡ Violent les envoie sans pause.',
   ] },
 ];
 
@@ -67218,13 +67229,16 @@ function ArtistsPanel() {
 // ════════════════════════════════════════════════
 const _tri = { busy:false, stop:false, msg:'', relYears:2, likYears:2, done:new Set(), subs:new Set() };
 function triSet(patch) { Object.assign(_tri, patch); _tri.subs.forEach(f => f()); }
-const TRI_YEARS      = [1, 2, 3, 4, 5, 7, 10];
+const TRI_YEARS      = [1, 2, 3, 4, 5, 7, 10, 0];   // 0 = tout afficher (tous les artistes à date connue)
 const TRI_LOOKUP_MAX = 50;    // artistes cherchés par clic (2 requêtes au plus chacun)
 const TRI_GAP_MS     = 400;   // pause entre deux requêtes (comme 🐢 Lent du scraping)
 const TRI_PAGE       = 100;   // lignes rendues avant « + Afficher »
 
-// Jour « N ans avant aujourd'hui » (clé locale, piège 16).
-function triCutoff(years) { const d = new Date(); d.setFullYear(d.getFullYear() - years); return localDayStr(d); }
+// Jour « N ans avant aujourd'hui » (clé locale, piège 16). 0 = tout afficher ⇒ borne après toute date.
+function triCutoff(years) {
+  if (!years) return '9999-12-31';
+  const d = new Date(); d.setFullYear(d.getFullYear() - years); return localDayStr(d);
+}
 // Date Spotify partielle → FIN de sa période (piège 19) : « 2022 » n'est pas plus vieux que le
 // 1er juin 2022.
 function triEnd(d) {
@@ -67366,10 +67380,10 @@ function TriList({ rows, empty, ...rest }) {
 function TriYears({ value, onChange, lead }) {
   return (
     <div style={{ display:'flex', alignItems:'center', gap:6, fontSize:10.5, color:C.muted, flexWrap:'wrap' }}>
-      <span>{lead}</span>
+      <span>{value ? lead : 'Afficher'}</span>
       <select value={value} onChange={e => onChange(Number(e.target.value))}
         style={{ background:'#111', border:`1px solid ${C.border}`, borderRadius:6, padding:'3px 7px', fontSize:10.5, color:C.text, outline:'none', cursor:'pointer' }}>
-        {TRI_YEARS.map(n => <option key={n} value={n}>{n} an{n > 1 ? 's' : ''}</option>)}
+        {TRI_YEARS.map(n => <option key={n} value={n}>{n ? `${n} an${n > 1 ? 's' : ''}` : 'tout afficher'}</option>)}
       </select>
     </div>
   );
@@ -67387,17 +67401,20 @@ function ArtistsTriPanel({ artists, onUnfollow, canFollow, offline, reloadArtist
 
   const relCut = triCutoff(relYears);
   const rel = React.useMemo(() => {
-    const old = [], unsure = [];
+    // `recent` = sortie de moins de N ans (connue ou prouvée par la base) : masqués, mais comptés
+    // — sans ce compte, un artiste fraîchement scanné et actif semble « oublié ».
+    const old = [], unsure = []; let recent = 0;
     for (const a of pool) {
       if (a.lastReleaseDate != null) {
         if (triEnd(a.lastReleaseDate) < relCut) old.push({ a, d: triEnd(a.lastReleaseDate), when: 'dernier son : ' + triFmt(a.lastReleaseDate, 'aucune sortie') });
+        else recent++;
         continue;
       }
       const loc = local.get(a.name.trim().toLowerCase());
-      if (loc && triEnd(loc) >= relCut) continue;   // sortie récente PROUVÉE par la base
+      if (loc && triEnd(loc) >= relCut) { recent++; continue; }   // sortie récente PROUVÉE par la base
       if (a.following !== false) unsure.push(a.id);
     }
-    return { old: old.sort(byOld), unsure };
+    return { old: old.sort(byOld), unsure, recent };
   }, [pool, local, relCut]);
 
   const likCut = triCutoff(likYears);
@@ -67440,7 +67457,8 @@ function ArtistsTriPanel({ artists, onUnfollow, canFollow, offline, reloadArtist
             </div>
           )}
           {!busy && msg && <div style={{ ...note, color: msg[0] === '⚠' ? '#f5a623' : C.dim }}>{msg}</div>}
-          <TriList rows={rel.old} empty={`Aucun artiste suivi sans sortie depuis ${relYears} an${relYears > 1 ? 's' : ''}.`} {...rowProps} />
+          {rel.recent > 0 && <div style={note}>{rel.recent} artiste(s) avec une sortie de moins de {relYears} an{relYears > 1 ? 's' : ''}, masqué(s) (« tout afficher » pour les voir).</div>}
+          <TriList rows={rel.old} empty={relYears ? `Aucun artiste suivi sans sortie depuis ${relYears} an${relYears > 1 ? 's' : ''}.` : 'Aucun artiste suivi à date connue.'} {...rowProps} />
         </div>
       </StatsCollapse>
       <StatsCollapse defaultOpen={false} color="#e05050" title={<span>❤ DERNIER SON LIKÉ {likFilled ? cnt(lik.old.length) : null}</span>}>
@@ -67453,7 +67471,7 @@ function ArtistsTriPanel({ artists, onUnfollow, canFollow, offline, reloadArtist
             <>
               <TriYears value={likYears} onChange={n => triSet({ likYears: n })} lead="Aucun titre liké depuis plus de" />
               {lik.unknown > 0 && <div style={note}>{lik.unknown} artiste(s) sans info (suivis après le dernier remplissage) : relance 🔀 Delta case cochée.</div>}
-              <TriList rows={lik.old} empty={`Aucun artiste suivi sans like depuis ${likYears} an${likYears > 1 ? 's' : ''}.`} {...rowProps} />
+              <TriList rows={lik.old} empty={likYears ? `Aucun artiste suivi sans like depuis ${likYears} an${likYears > 1 ? 's' : ''}.` : 'Aucun artiste suivi à date connue.'} {...rowProps} />
             </>
           )}
         </div>
