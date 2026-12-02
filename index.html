@@ -283,7 +283,7 @@ const ESTIMATED_TOTAL = 1400;
 // major=floor(N/100), minor=floor(N/10)%10, patch=N%10 (ex. 243 → 2.4.3, 250 → 2.5.0).
 // À incrémenter manuellement à chaque commit (= git rev-list --count HEAD après le commit).
 // ⚠ Les commits automatiques de la GitHub Action (data/) gonflent aussi N — un par jour.
-const APP_VERSION = '13.21.271';
+const APP_VERSION = '13.21.272';
 
 // ════════════════════════════════════════════════
 // PKCE
@@ -2737,46 +2737,53 @@ function artistsApplyFollowing(followedIds) {
   });
   return { off, on };
 }
-// ── Quota de scraping : 100 artistes max par fenêtre GLISSANTE de 24h ──
-// Avant : remise à zéro à minuit (jour LOCAL) — on pouvait scraper 100 à 23h30
-// puis 100 de plus à 00h30 (1h plus tard). Désormais, atteindre 100 démarre un
-// compteur de 24h ; la prochaine session est refusée jusqu'à expiration de cette
-// fenêtre. Stockage : localStorage spotifyplus_daily_scrapings = { count, until, last }.
-// `last` = timestamp ms du DERNIER artiste scrapé : le compteur repart à 0 dès que
-// 24h se sont écoulées depuis ce dernier scrap, MÊME si on n'a pas atteint 100
-// (avant, scraper 95 puis revenir 3 jours plus tard affichait encore 95).
+// ── Quota de scraping : 100 unités max par fenêtre VRAIMENT glissante de 25 h ──
+// Chaque unité (page d'albums, cf. `quotaGet`) garde son horodatage et expire SEULE 25 h
+// après : 30 le matin + 30 l'après-midi ⇒ le lendemain après-midi, les 30 du matin sont
+// déjà sortis du compte. (Avant : { count, until, last }, remis à 0 d'un bloc 24 h après
+// le DERNIER scrap ⇒ scraper sans arrêt ne libérait jamais rien.)
+// Stockage : localStorage spotifyplus_daily_scrapings = { ts:[ms…] } (hors sauvegarde).
+// `until` = instant où le compte repasse sous 100 (unité la plus ancienne qui fait
+// dépasser + 25 h) ; 0 si le quota n'est pas atteint.
+// ⚠ 🐌 Ultra lent (`scrapeModeUltra`) IGNORE ce plafond mais y AJOUTE ses unités : revenir
+// en 🐢/⚡ après une grosse passe ultra lente trouve le quota consommé.
 const QUOTA_LS_KEY = 'spotifyplus_daily_scrapings';
 const QUOTA_MAX = 100;
-const QUOTA_MS = 24 * 60 * 60 * 1000;
-// Lit le quota persisté ; le compteur repart à 0 si la fenêtre 100-atteint est
-// expirée OU si plus de 24h se sont écoulées depuis le dernier scrap (inactivité).
-function loadQuota() {
+const QUOTA_MS = 25 * 60 * 60 * 1000;
+function quotaStamps() {
   try {
     const d = JSON.parse(localStorage.getItem(QUOTA_LS_KEY) || 'null');
-    if (d && typeof d.count === 'number') {
-      if (d.until && Date.now() >= d.until) return { count: 0, until: 0, last: 0 }; // fenêtre 100 expirée
-      if (d.last && Date.now() - d.last >= QUOTA_MS) return { count: 0, until: 0, last: 0 }; // ≥ 24h sans scrap
-      return { count: d.count, until: d.until || 0, last: d.last || 0 };
+    if (!d) return [];
+    if (Array.isArray(d.ts)) return d.ts.filter(t => typeof t === 'number');
+    // Ancien format { count, until, last } : ses propres règles de remise à 0, puis
+    // `count` unités datées de `last` (prudent : elles expirent toutes ensemble).
+    if (typeof d.count === 'number' && d.count > 0) {
+      const now = Date.now();
+      if (d.until && now >= d.until) return [];
+      if (d.last && now - d.last >= 24 * 60 * 60 * 1000) return [];
+      return Array(Math.min(d.count, 1000)).fill(d.last || now);
     }
   } catch {}
-  return { count: 0, until: 0, last: 0 };
+  return [];
 }
-function saveQuota(count, until, last) {
-  try { localStorage.setItem(QUOTA_LS_KEY, JSON.stringify({ count, until: until || 0, last: last || 0 })); } catch {}
+function quotaFrom(all) {
+  const now = Date.now();
+  const ts = all.filter(t => now - t < QUOTA_MS).sort((a, b) => a - b);
+  const count = ts.length;
+  const until = count >= QUOTA_MAX ? ts[count - QUOTA_MAX] + QUOTA_MS : 0;
+  return { count, until, last: count ? ts[count - 1] : 0, ts };
 }
-// Garantit qu'une fenêtre 24h existe dès que le quota est atteint. Auto-réparant :
-// un état hérité de l'ancien format ({ date, count:100 } sans `until`) ou un arrêt
-// qui n'aurait pas posé de date laissait le compteur bloqué à 100 SANS countdown ni
-// date affichable. Si count ≥ 100 sans fenêtre valide → ouvre/persiste 24h maintenant.
-// Retourne le timestamp de fin de fenêtre (0 si quota non atteint).
-function ensureQuotaWindow() {
-  const q = loadQuota();
-  if (q.count < QUOTA_MAX) return 0;
-  if (q.until && q.until > Date.now()) return q.until;
-  const until = Date.now() + QUOTA_MS;
-  saveQuota(QUOTA_MAX, until, q.last);
-  return until;
+// Lit le quota persisté : seules les unités de moins de 25 h comptent.
+function loadQuota() { return quotaFrom(quotaStamps()); }
+// Ajoute une unité datée de `at` ; renvoie le quota à jour.
+function quotaAdd(at) {
+  const q = quotaFrom([...quotaStamps(), at || Date.now()]);
+  try { localStorage.setItem(QUOTA_LS_KEY, JSON.stringify({ ts: q.ts })); } catch {}
+  return q;
 }
+function quotaReset() { try { localStorage.removeItem(QUOTA_LS_KEY); } catch {} }
+// Fin de la fenêtre bloquante (0 si quota non atteint).
+function ensureQuotaWindow() { return loadQuota().until; }
 
 // ── SCRAPING MUSIQUE AUTOMATIQUE (9.0.2) ───────────────────────────────────────
 // Demande utilisateur : « comme TV Time qui check 1×/jour, même concept sur le scraping
@@ -2789,6 +2796,7 @@ const MUSIC_AUTO_LS       = 'spotifyplus_music_autosync';      // 'off' = désac
 const MUSIC_AUTO_DAY_LS   = 'spotifyplus_music_autosync_day';  // jour de la dernière passe TERMINÉE
 const MUSIC_AUTO_DELAY_MS = 4000;                              // laisse l'UI se monter avant de démarrer
 const MUSIC_AUTO_CHECK_MS = 10 * 60 * 1000;                    // re-tentative pendant la session (100 % local)
+const MUSIC_AUTO_MIN_FREE = 10;                                // places de quota libres avant une relance auto
 const DBX_AUTO_DELAY_MS   = 30000;                             // après le départ d'un scraping auto (4 s) : il la reporte
 // ⚠ Absent = ACTIVÉ, seule la valeur 'off' désactive — même convention que `moduleEnabled`,
 // `moduleOnHome`, `apiExported` et `vetPrixShown`.
@@ -2802,13 +2810,15 @@ function musicAutoSetDay(k){ try { localStorage.setItem(MUSIC_AUTO_DAY_LS, k); }
 // Une passe automatique est-elle légitime MAINTENANT ? 100 % local, AUCUNE requête : c'est ce
 // qui permet de re-tester toutes les 10 min sans rien coûter.
 // ⚠ Le jour n'est marqué que par une passe qui va au BOUT (`endSync('completed')`) : arrêtée
-// au quota, elle reste « due » et repartira dès que la fenêtre glissante de 24 h aura expiré,
+// au quota, elle reste « due » et repartira dès que la fenêtre glissante de 25 h libère de la place,
 // exactement comme la reprise de `tvSyncDaily`.
 function musicAutoDue() {
   if (!musicAutoOn()) return false;
   if (musicAutoDay() === tvDayKey()) return false;   // passe complète déjà faite aujourd'hui
   if (Date.now() < _rlUntil) return false;           // fenêtre rate-limit 429 persistée
-  if (loadQuota().count >= QUOTA_MAX) return false;  // quota 24 h consommé
+  // Quota 25 h : il se libère unité par unité ⇒ attendre `MUSIC_AUTO_MIN_FREE` places, sinon
+  // une relance toutes les 10 min pour 1 artiste (🐌 Ultra lent ignore le plafond).
+  if (!scrapeModeUltra() && loadQuota().count > QUOTA_MAX - MUSIC_AUTO_MIN_FREE) return false;
   return true;
 }
 
@@ -3591,7 +3601,7 @@ const FULL_SCRAPE_FROM = '1900-01-01';
 // déroulant `next` page par page — et non plus sa seule dernière année. La sentinelle
 // `FULL_SCRAPE_FROM` sert donc de cutoff RÉEL (rien n'est filtré par la date) en plus de
 // marquer l'état « premier scan pas encore terminé » (panneau Artistes, reprise après 429).
-// ⚠ CE QUE ÇA COÛTE, ET COMMENT C'EST PAYÉ : le quota des 24 h (« 100 artistes ») se compte
+// ⚠ CE QUE ÇA COÛTE, ET COMMENT C'EST PAYÉ : le quota des 25 h glissantes (« 100 ») se compte
 // en PAGES D'ALBUMS (`quotaGet` dans `startSync`) : un artiste connu = 1, un premier scan de
 // 5 pages = 5 ; les pages de pistes ne comptent pas (choix utilisateur, cf. SCRAPE_MODE_LS :
 // Spotify reçoit donc plus de requêtes que le compteur n'en affiche).
@@ -3613,15 +3623,34 @@ const SYNC_ARTIST_TTL = 7 * 24 * 60 * 60 * 1000;
 // Écart minimal entre deux requêtes de scan : les pistes d'une discographie partaient en
 // rafale, sans pause, et la rafale suffit à déclencher le 429 de Spotify (fenêtre ~30 s).
 const SCAN_REQ_GAP_MS = 400;
+// 🐌 Ultra lent : écart entre DEUX requêtes QUELCONQUES de la synchro (compte, liste des
+// suivis, albums, pistes). Spotify ne publie pas son seuil (fenêtre glissante de 30 s, plus
+// basse en Development Mode) ; 3 s = 10 requêtes / 30 s, marge choisie parce que ce mode
+// tourne sans plafond et longtemps, et qu'un 429 en dev mode peut bloquer 13 à 19 h.
+// Le poll du lecteur (écoute en parallèle) n'est PAS compté dans ce calcul.
+const SCAN_ULTRA_GAP_MS = 3000;
 // Mode de scraping (préférence d'appareil, hors sauvegarde), basculé par le bouton à gauche
 // de « Lancer / Recommencer » (`ScrapeModeBtn`) et relu à CHAQUE requête (`quotaGet`) :
 // LES DEUX modes comptent le quota de la même façon (comptage d'avant 13.21.258) : seules
 // les pages d'ALBUMS comptent (un artiste connu = 1, un premier scan = ses N pages), pistes
 // hors quota ; l'artiste en cours est fini avant l'arrêt (test en tête de boucle d'artiste).
+// - 'ultra' : 🐌 Ultra lent = `SCAN_ULTRA_GAP_MS` entre TOUTES les requêtes, plafond de 100
+//   IGNORÉ (unités quand même ajoutées au compteur des autres modes).
 // - 'slow' (absent = slow) : 🐢 Lent = requêtes une par une, `SCAN_REQ_GAP_MS` entre deux.
 // - 'fast' : ⚡ Violent = sans pause (rafale de pistes). ⚠ Risque de 429 (24 h de blocage).
+// Écrire par `scrapeModeSet` (prévient `useScrapeMode` : bandeaux de quota, bouton Lancer).
 const SCRAPE_MODE_LS = 'spotifyplus_scrape_mode';
-const scrapeModeFast = () => lsGet(SCRAPE_MODE_LS) === 'fast';
+const SCRAPE_MODES = ['ultra', 'slow', 'fast'];
+const scrapeMode = () => { const m = lsGet(SCRAPE_MODE_LS); return SCRAPE_MODES.includes(m) ? m : 'slow'; };
+const scrapeModeFast  = () => scrapeMode() === 'fast';
+const scrapeModeUltra = () => scrapeMode() === 'ultra';
+const _scrapeModeSubs = new Set();
+function scrapeModeSet(m) { lsSet(SCRAPE_MODE_LS, m); _scrapeModeSubs.forEach(f => f(m)); }
+function useScrapeMode() {
+  const [m, setM] = React.useState(scrapeMode);
+  React.useEffect(() => { _scrapeModeSubs.add(setM); return () => { _scrapeModeSubs.delete(setM); }; }, []);
+  return m;
+}
 // Une release_date Spotify a une précision variable : 'day' ("2026-05-10"), 'month'
 // ("2026-05") ou 'year' ("2026"). new Date("2026") → 1er janvier : une nouveauté datée à
 // l'année seule passait alors SOUS le cutoff (ex. 2026-03-15) et était ratée. On considère
@@ -3777,7 +3806,7 @@ function StoreProvider({ children }) {
   const [nextCallTotal, setNextCallTotal] = React.useState(0);
   const [eta,           setEta]         = React.useState('');
   const [dailyScrapings, setDailyScrapings] = React.useState(0);
-  const [quotaUntil,    setQuotaUntil]  = React.useState(0);     // fenêtre 24h ouverte par les 100 artistes
+  const [quotaUntil,    setQuotaUntil]  = React.useState(0);     // fin de la fenêtre bloquante des 100 (25 h glissantes)
 
   const [feed,          setFeed]        = React.useState([]);
   React.useEffect(() => { feedRef.current = feed; }, [feed]);
@@ -4053,7 +4082,7 @@ function StoreProvider({ children }) {
 
         try {
           setDailyScrapings(loadQuota().count);
-          const until = ensureQuotaWindow(); // expose/ouvre la fenêtre 24h si quota atteint
+          const until = ensureQuotaWindow(); // expose la fenêtre 25 h si quota atteint
           if (until) setQuotaUntil(until);
         } catch {}
 
@@ -4800,21 +4829,23 @@ function StoreProvider({ children }) {
     try { localStorage.removeItem(RL_LS_KEY); } catch {}
     setBlockedUntil(0);
 
-    // Quota 24h déjà atteint : refuser avant de dépenser /me + pages d'artistes.
-    // loadQuota() remet le compteur à 0 si la fenêtre glissante de 24h est expirée.
-    let dailyCount = loadQuota().count;
-    if (dailyCount >= QUOTA_MAX) {
-      const until = ensureQuotaWindow(); // fenêtre active ré-exposée, ou ouverte si état hérité
-      setQuotaUntil(until);
+    // Quota 25 h déjà atteint : refuser avant de dépenser /me + pages d'artistes.
+    // loadQuota() ne compte que les unités de moins de 25 h. 🐌 Ultra lent : jamais refusé.
+    const q0 = loadQuota();
+    let dailyCount = q0.count;
+    let unitsSpent = 0;   // unités de CETTE synchro (dailyCount, lui, perd les unités expirées)
+    setQuotaUntil(q0.until);
+    setDailyScrapings(dailyCount);
+    if (dailyCount >= QUOTA_MAX && !scrapeModeUltra()) {
+      const until = q0.until;
       setDailyScrapings(dailyCount);
       const mins = Math.ceil((until - Date.now()) / 60000);
       const h = Math.floor(mins / 60), m = mins % 60;
       const when = new Date(until).toLocaleString('fr-FR', { dateStyle: 'long', timeStyle: 'short' });
-      log(`⛔ Quota de 100 artistes atteint — prochaine synchro possible le ${when} (dans ${h > 0 ? h + ' h ' : ''}${m} min).`, 'error');
-      setStatus('Quota 24h atteint', 'error');
+      log(`⛔ Quota de 100 atteint — prochaine synchro possible le ${when} (dans ${h > 0 ? h + ' h ' : ''}${m} min), ou tout de suite en 🐌 Ultra lent.`, 'error');
+      setStatus('Quota 25h atteint', 'error');
       return;
     }
-    setQuotaUntil(0);
 
     const { skipCount = 0, resumeUrl = null, resumeOffset = 0 } = options;
     setResumableSession(null);
@@ -4852,10 +4883,17 @@ function StoreProvider({ children }) {
         }
       };
 
-      // Wrapper apiGet : checkpoint avant chaque tentative + stop complet dès le PREMIER 429
+      // Wrapper apiGet : checkpoint avant chaque tentative + stop complet dès le PREMIER 429.
+      // 🐌 Ultra lent : `SCAN_ULTRA_GAP_MS` entre deux requêtes quelconques (relu à chaque fois).
+      let lastAnyReq = 0;
       const apiGetSafe = async (url) => {
         while (true) {
           await checkpoint();
+          if (scrapeModeUltra()) {
+            const wait = lastAnyReq + SCAN_ULTRA_GAP_MS - Date.now();
+            if (wait > 0) { await sleep(wait); await checkpoint(); }
+          }
+          lastAnyReq = Date.now();
           let data;
           try {
             data = await apiGet(url);
@@ -4885,27 +4923,23 @@ function StoreProvider({ children }) {
       };
 
       // ⚠ Toute requête d'un scan d'artiste passe ici (cf. SCRAPE_MODE_LS). Page d'ALBUMS = UNE
-      // unité du quota des 24 h, comptée même en échec (elle est partie) ; `tracks` = page de
+      // unité du quota des 25 h, comptée même en échec (elle est partie) ; `tracks` = page de
       // pistes, jamais comptée. Aucun arrêt ici : le quota n'est testé qu'en tête de boucle
-      // d'artiste (l'artiste en cours est toujours fini). 🐢 Lent : `SCAN_REQ_GAP_MS` entre deux.
+      // d'artiste (l'artiste en cours est toujours fini). 🐢 Lent : `SCAN_REQ_GAP_MS` entre deux ;
+      // 🐌 Ultra lent : l'écart est déjà imposé par `apiGetSafe`.
       let lastScanReq = 0;
       const quotaGet = async (url, tracks = false) => {
-        const gap = scrapeModeFast() ? 0 : lastScanReq + SCAN_REQ_GAP_MS - Date.now();
+        const gap = scrapeMode() !== 'slow' ? 0 : lastScanReq + SCAN_REQ_GAP_MS - Date.now();
         if (gap > 0) await sleep(gap);
         if (tracks) { try { return await apiGetSafe(url); } finally { lastScanReq = Date.now(); } }
         try { return await apiGetSafe(url); }
         finally {
           lastScanReq = Date.now();
-          dailyCount++;
-          // `last` = instant de ce scrap : sert au reset d'inactivité. 100e page d'albums ⇒ ouvre la
-          // fenêtre glissante de 24 h (gelée à cet instant).
-          if (dailyCount >= QUOTA_MAX) {
-            const until = lastScanReq + QUOTA_MS;
-            saveQuota(dailyCount, until, lastScanReq);
-            setQuotaUntil(until);
-          } else {
-            saveQuota(dailyCount, 0, lastScanReq);
-          }
+          // Unité datée, expirée seule 25 h plus tard (compte relu : d'autres ont pu expirer).
+          const q = quotaAdd(lastScanReq);
+          dailyCount = q.count;
+          unitsSpent++;
+          setQuotaUntil(q.until);
           setDailyScrapings(dailyCount);
         }
       };
@@ -5018,8 +5052,9 @@ function StoreProvider({ children }) {
           if (!resumeUrl && globalArtistIndex <= skipCount) continue;
           await checkpoint();
 
-          // Quota 24h atteint : arrêt traité dans le catch (`SYNC_QUOTA_STOP`), comme en plein artiste.
-          if (dailyCount >= QUOTA_MAX) throw new Error('SYNC_QUOTA_STOP');
+          // Quota 25 h atteint : arrêt traité dans le catch (`SYNC_QUOTA_STOP`), comme en plein
+          // artiste. 🐌 Ultra lent : mode relu ici, basculer en plein scan remet le plafond.
+          if (dailyCount >= QUOTA_MAX && !scrapeModeUltra()) throw new Error('SYNC_QUOTA_STOP');
           const artist = artists[i];
           curScan = { pageUrl, offset: i, scanned: artistsScanned, total: totalArtists, name: artist.name, save: null };
           artistsScanned++;
@@ -5085,7 +5120,7 @@ function StoreProvider({ children }) {
             const p = JSON.parse(localStorage.getItem(SYNC_ARTIST_LS) || 'null');
             if (p?.id === artist.id && Array.isArray(p.albums) && Date.now() - (p.at || 0) < SYNC_ARTIST_TTL) resumed = p;
           } catch {}
-          const costFrom   = dailyCount;
+          const costFrom   = unitsSpent;
           const albumsDone = new Set(resumed?.done || []);   // sorties dont les pistes sont déjà en base
           let albumsData   = null;   // { items } agrégé ; null = même la 1re page a échoué → branche d'erreur
           let albumPages   = resumed?.pages || 0;  // pages d'albums lues pour cet artiste (reprise comprise)
@@ -5265,7 +5300,7 @@ function StoreProvider({ children }) {
             }
             // #opt : un seul setFeed par artiste (au lieu d'une recopie du tableau par album)
             if (artistFeedItems.length) setFeed(F => [...F, ...artistFeedItems].slice(0, 1000));
-            if (firstScrape || resumed) log(`★ ${artist.name} · scan terminé — ${dailyCount - costFrom} unité(s) de quota (${dailyCount}/${QUOTA_MAX})`, 'info');
+            if (firstScrape || resumed) log(`★ ${artist.name} · scan terminé — ${unitsSpent - costFrom} unité(s) de quota (${dailyCount}/${QUOTA_MAX})`, 'info');
 
             // Sortie la plus récente de la liste lue (scan incrémental : page 1 de chaque groupe,
             // déjà triée du plus récent au plus ancien) → `last_release_date` (🧹 Tri des Following).
@@ -5389,11 +5424,11 @@ function StoreProvider({ children }) {
         }));
       }
       if (err.message === 'SYNC_QUOTA_STOP') {
-        const until = ensureQuotaWindow(); // posée à la 100e requête ; ouverte ici si absente
+        const until = ensureQuotaWindow(); // la plus ancienne unité qui fait dépasser + 25 h
         setQuotaUntil(until);
         const when = new Date(until).toLocaleString('fr-FR', { dateStyle: 'long', timeStyle: 'short' });
-        log(`⛔ Quota de ${QUOTA_MAX} artistes atteint (fenêtre de 24h)${curScan ? ` — arrêt en plein scan de ${curScan.name}, repris là où il s'est arrêté` : ''}. Prochaine synchro possible le ${when}.`, 'error');
-        setStatus('Quota 24h atteint', 'error');
+        log(`⛔ Quota de ${QUOTA_MAX} atteint (fenêtre glissante de 25h)${curScan ? ` — arrêt en plein scan de ${curScan.name}, repris là où il s'est arrêté` : ''}. Prochaine synchro possible le ${when}.`, 'error');
+        setStatus('Quota 25h atteint', 'error');
         notify('Spotify+ — Session terminée', `Quota de ${QUOTA_MAX} artistes atteint. Prochaine synchro le ${when}.`);
         await endSync('daily_limit');
         return;
@@ -5587,7 +5622,7 @@ function StoreProvider({ children }) {
   // Réinitialise manuellement le quota 24h (compteur + fenêtre) — débloque une
   // synchro sans attendre l'expiration des 24h. Confirmation côté UI.
   const resetQuota = () => {
-    saveQuota(0, 0);
+    quotaReset();
     setDailyScrapings(0);
     setQuotaUntil(0);
     _rlClear();             // + blocage 429 de 24 h (`RL_HARD_MS`)
@@ -27024,7 +27059,7 @@ function HubHome({ isMobile, onGo, disabled }) {
   const todayStr = tileTodayStr();
   // Nouvelles sorties : la pastille verte signale que le scraping est PRÊT (ni bloqué par
   // le rate-limit 429, ni par le quota 24h), pas « pas encore vu aujourd'hui »
-  const scrapReady = !(blockedUntil && blockedUntil > Date.now()) && !(quotaUntil && quotaUntil > Date.now());
+  const scrapReady = !(blockedUntil && blockedUntil > Date.now()) && (scrapeModeUltra() || !(quotaUntil && quotaUntil > Date.now()));
   // Survol de la section du haut (desktop) : le texte survolé s'illumine
   const hoverGlow = on => e => {
     if (isMobile) return;
@@ -27473,9 +27508,10 @@ function ScrapingStatusPanel({ compact=false }) {
     ? ((s.paused || s.rlWaiting) ? 'EN PAUSE' : 'EN COURS')
     : (s.stats.artists > 0 ? 'TERMINÉ' : 'EN ATTENTE');
 
-  // Countdown quota 24h re-rendu chaque seconde tant que la fenêtre est active (horloge partagée)
+  // Countdown quota 25 h re-rendu chaque seconde tant que la fenêtre est active (horloge partagée)
   useSharedTick(s.quotaUntil > Date.now());
   const quotaLeft = s.quotaUntil > Date.now() ? s.quotaUntil - Date.now() : 0;
+  const ultra = useScrapeMode() === 'ultra';
 
   return (
     <div style={{ borderRadius:10, background:C.surface, border:`1px solid ${C.border}`, padding: compact?'10px 12px':'14px 16px' }}>
@@ -27492,14 +27528,14 @@ function ScrapingStatusPanel({ compact=false }) {
           <div key={lbl} style={{ background:C.surfaceHigh, border: compact?'none':`1px solid ${C.border}`, borderRadius: compact?6:8, padding: compact?'8px 6px':'12px 14px', textAlign: compact?'center':'left' }}>
             <div style={{ fontSize: compact?14:24, fontWeight:700, color, fontFamily:'DM Mono,monospace', lineHeight:1, whiteSpace:'nowrap', overflow:'hidden', textOverflow:'ellipsis' }}>{val}</div>
             <div style={{ fontSize:9, color:C.muted, marginTop: compact?3:6, textTransform:'uppercase', letterSpacing:'0.05em' }}>{lbl}</div>
-            {sub && <div style={{ fontSize:9, color:C.accent, marginTop:2, fontFamily:'DM Mono,monospace', opacity:0.7 }}>{sub} sur 24h</div>}
+            {sub && <div style={{ fontSize:9, color:C.accent, marginTop:2, fontFamily:'DM Mono,monospace', opacity:0.7 }}>{sub} sur 25h</div>}
           </div>
         ))}
       </div>
       <ProgressBar pct={pct} />
       {quotaLeft > 0 && (
         <div style={{ marginTop: compact?8:10, fontSize: compact?10:11, color:'#c08a40', background:'#181206', border:'1px solid #3a2a14', borderRadius:6, padding:'7px 10px', textAlign:'center', fontFamily:'DM Mono,monospace', lineHeight:1.5 }}>
-          ⏳ Quota de 100 artistes atteint<br/>Prochaine synchro le <b>{fmtQuotaWhen(s.quotaUntil)}</b> (dans {fmtRemaining(quotaLeft)})
+          ⏳ Quota de 100 atteint{ultra ? ' — ignoré en 🐌 Ultra lent' : ''}<br/>{ultra ? 'Retour sous 100' : 'Prochaine synchro'} le <b>{fmtQuotaWhen(s.quotaUntil)}</b> (dans {fmtRemaining(quotaLeft)})
         </div>
       )}
       <div style={{ marginTop: compact?8:10, display:'flex', alignItems:'center', gap:8, flexWrap:'wrap' }}>
@@ -27518,7 +27554,8 @@ function DateRangePanel({ compact=false }) {
 
   // Blocage 429 (rate limit) OU quota 24h : countdown re-rendu chaque seconde tant qu'actif (horloge partagée)
   const blocked = s.blockedUntil > Date.now();
-  const quotaBlocked = s.quotaUntil > Date.now();
+  const ultra = useScrapeMode() === 'ultra';   // 🐌 : plafond de 100 ignoré
+  const quotaBlocked = s.quotaUntil > Date.now() && !ultra;
   const anyBlock = blocked || quotaBlocked;
   useSharedTick(Math.max(s.blockedUntil, s.quotaUntil) > Date.now());
   const blockedMin = blocked ? Math.ceil((s.blockedUntil - Date.now()) / 60000) : 0;
@@ -27541,10 +27578,10 @@ function DateRangePanel({ compact=false }) {
         </div>
       )}
 
-      {/* Bandeau quota 24h (100 artistes atteints) */}
+      {/* Bandeau quota 25 h (100 atteints) */}
       {quotaBlocked && !blocked && (
         <div style={{ fontSize:10, color:'#c08a40', background:'#181206', border:'1px solid #3a2a14', borderRadius:6, padding:'6px 10px', marginBottom:8, textAlign:'center' }}>
-          ⏳ Quota de 100 artistes atteint — prochaine synchro le <b>{fmtQuotaWhen(s.quotaUntil)}</b> (dans {fmtRemaining(s.quotaUntil - Date.now())})
+          ⏳ Quota de 100 atteint — prochaine synchro le <b>{fmtQuotaWhen(s.quotaUntil)}</b> (dans {fmtRemaining(s.quotaUntil - Date.now())}), ou tout de suite en 🐌 Ultra lent
         </div>
       )}
 
@@ -27576,19 +27613,22 @@ function DateRangePanel({ compact=false }) {
   );
 }
 
-// Bascule 🐢 Lent / ⚡ Violent (cf. SCRAPE_MODE_LS) : effet immédiat, même en plein scraping.
+// Bascule 🐌 Ultra lent → 🐢 Lent → ⚡ Violent (cf. SCRAPE_MODE_LS) : effet immédiat, même en
+// plein scraping (mode relu à chaque requête et en tête de chaque artiste).
+const SCRAPE_MODE_UI = {
+  ultra: { label:'🐌 Scrapping Ultra lent', col:'#8fbf5a' },
+  slow:  { label:'🐢 Scrapping Lent',       col:null },
+  fast:  { label:'⚡ Scrapping Violent',    col:'#e0663a' },
+};
 function ScrapeModeBtn({ compact=false }) {
-  const [fast, setFast] = React.useState(scrapeModeFast);
-  const toggle = () => {
-    const next = !fast;
-    lsSet(SCRAPE_MODE_LS, next ? 'fast' : 'slow');
-    setFast(next);
-  };
-  const col = fast ? '#e0663a' : C.accent;
+  const mode = useScrapeMode();
+  const toggle = () => scrapeModeSet(SCRAPE_MODES[(SCRAPE_MODES.indexOf(mode) + 1) % SCRAPE_MODES.length]);
+  const ui = SCRAPE_MODE_UI[mode];
+  const col = ui.col || C.accent;
   return (
-    <button onClick={toggle} aria-pressed={fast}
+    <button onClick={toggle} aria-label={`Mode de scraping : ${ui.label}`}
       style={{ flex:1, background:`${col}18`, border:`1px solid ${col}55`, borderRadius:6, padding: compact?'8px 0':'7px 0', cursor:'pointer', color:col, fontSize:11, fontWeight:700 }}>
-      {fast ? '⚡ Scrapping Violent' : '🐢 Scrapping Lent'}
+      {ui.label}
     </button>
   );
 }
@@ -27596,6 +27636,7 @@ function ScrapeModeBtn({ compact=false }) {
 function NextCallPanel({ compact=false }) {
   const s  = useStore();
   const sy = useSyncInfo();   // le décompte change 1×/s : il vit dans SyncCtx, pas dans le store
+  const ultra = useScrapeMode() === 'ultra';
   if (!s.scraping || sy.nextCall <= 0) return null;
   const pct = sy.nextCallTotal > 0 ? (sy.nextCall / sy.nextCallTotal) * 100 : 0;
   return (
@@ -27615,9 +27656,10 @@ function NextCallPanel({ compact=false }) {
         // Artistes restants dans la session du jour (max 100), MAIS plafonné au nombre
         // d'artistes qu'il reste réellement à scanner : si l'utilisateur suit < 100 artistes,
         // la session se termine avant d'atteindre le quota, l'ETA ne doit pas le surestimer.
-        const quotaLeft   = Math.max(0, 100 - s.dailyScrapings);
+        const quotaLeft   = ultra ? Infinity : Math.max(0, 100 - s.dailyScrapings);   // 🐌 : sans plafond
         const followLeft  = s.stats.total > 0 ? Math.max(0, s.stats.total - s.stats.artists) : quotaLeft;
         const remainingToday = Math.min(quotaLeft, followLeft);
+        if (!Number.isFinite(remainingToday)) return null;   // 🐌 sans total connu : pas d'estimation
         if (remainingToday === 0) return (
           <div style={{ display:'flex', justifyContent:'space-between', marginTop:4, fontSize:10, color:C.muted }}>
             <span>Temps total de la session</span>
@@ -32852,6 +32894,11 @@ const APROPOS_COLORS = { general:'#b06cf5', modules:'#8a7bf5', auth:'#5a9bff', a
 // ⚠ À TENIR À JOUR À CHAQUE COMMIT qui bumpe APP_VERSION : ajouter l'entrée en tête (même
 // `v` que APP_VERSION) et retirer la 6e. Texte pour l'utilisateur, pas le détail technique.
 const RELEASE_NOTES = [
+  { v:'13.21.272', date:'2026-12-02', title:'🐌 Scraping Ultra lent, quota sur 25 h', items:[
+    'Nouveau mode 🐌 Scrapping Ultra lent (le bouton passe 🐢 → ⚡ → 🐌) : 3 s entre chaque requête, sans limite de 100. Ce que tu scrapes dans ce mode compte quand même dans les 100 des deux autres modes.',
+    'Les 100 se comptent sur 25 h glissantes : chaque scan sort du compteur 25 h après avoir été fait. Ce que tu as scrapé à 9 h est libéré le lendemain à 10 h, même si tu as scrapé l’après-midi.',
+    'Le scraping automatique attend qu’au moins 10 places se libèrent avant de repartir.',
+  ] },
   { v:'13.21.271', date:'2026-12-02', title:'🎵 Lecteur horizontal : barre de progression', items:[
     'En mode horizontal, une barre de progression s’affiche sous les boutons : touche-la ou fais-la glisser pour avancer ou reculer dans le titre.',
   ] },
@@ -32868,10 +32915,6 @@ const RELEASE_NOTES = [
     '🔀 Delta (en tête du Tri) : ▶ Analyser, la case ❤ Remplir Last son liké ?, les artistes suivis sans titre en playlist (⊘) et les non suivis présents chez toi (➕).',
     '📦 Playlists, IA & exports (en dernier) : Delta Playlist, 🤖 IA, mode 🐞 et les trois téléchargements .txt.',
     'Le filtre choisi reste en place quand on replie le collapse. Un seul bandeau explique les boutons grisés.',
-  ] },
-  { v:'13.21.267', date:'2026-12-02', title:'🔢 Tri des Following : nombre de likes', items:[
-    'Nouveau collapse 🔢 Nbr de musiques likées : chaque artiste suivi avec son nombre de titres likés, du moins liké au plus liké, puis par ordre alphabétique.',
-    'Les nombres sont mis à jour à chaque analyse 🔀 Delta.',
   ] },
 ];
 
@@ -33749,7 +33792,7 @@ function VosEcoutesPanel() {
           FINANCE_CYAN)}
         {autoSwitch(autoMusic, toggleAutoMusic, '🎶 Scraping musique', '1×/jour, jusqu\'au quota',
           autoMusic
-            ? 'Activé : dès la connexion, le scraping part tout seul et va jusqu\'au quota de 100 artistes, même si tu es sur un autre module. Coupé par le quota, il reprend là où il s\'était arrêté dès que ta fenêtre de 24 h expire.'
+            ? 'Activé : dès la connexion, le scraping part tout seul et va jusqu\'au quota de 100 artistes, même si tu es sur un autre module. Coupé par le quota, il reprend là où il s\'était arrêté dès que la fenêtre glissante de 25 h libère de la place.'
             : 'Désactivé : le scraping ne démarre que si tu cliques sur « Lancer » dans Musique → ⚙ Scraping.',
           MUSIQUE_COLOR)}
         {autoSwitch(autoTv, toggleAutoTv, '🎬 Synchro TV Time', '1×/jour, vidéos & saisons',
@@ -70237,7 +70280,7 @@ const IA_ACTIONS = [
       if (c.store.offline) return 'Mode hors ligne : pas de scraping.';
       if (musicAutoDay() === tvDayKey()) return "Le scraping est déjà terminé pour aujourd'hui.";
       if (Date.now() < _rlUntil) return 'Spotify limite les requêtes en ce moment (fenêtre 429).';
-      if (loadQuota().count >= QUOTA_MAX) return 'Quota de 100 artistes atteint sur 24 h.';
+      if (!scrapeModeUltra() && loadQuota().count >= QUOTA_MAX) return 'Quota de 100 atteint sur 25 h (🐌 Ultra lent l\'ignore).';
       if (c.store.scraping) return 'Un scraping est déjà en cours.';
       return null;
     },
