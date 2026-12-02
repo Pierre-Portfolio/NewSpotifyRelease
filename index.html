@@ -283,7 +283,7 @@ const ESTIMATED_TOTAL = 1400;
 // major=floor(N/100), minor=floor(N/10)%10, patch=N%10 (ex. 243 → 2.4.3, 250 → 2.5.0).
 // À incrémenter manuellement à chaque commit (= git rev-list --count HEAD après le commit).
 // ⚠ Les commits automatiques de la GitHub Action (data/) gonflent aussi N — un par jour.
-const APP_VERSION = '13.21.265';
+const APP_VERSION = '13.21.266';
 
 // ════════════════════════════════════════════════
 // PKCE
@@ -2661,21 +2661,6 @@ function libraryWriteFailed(res) {
   return false;
 }
 
-// ── Artistes « inconnus » de la table locale ───────────────────────────────────
-// Une ligne d'`artists_scraped` peut n'avoir AUCUN nom : elle date d'avant la colonne
-// `name` (migration), ou vient d'une sauvegarde qui ne portait que `spotify_id` + `name`.
-// Comme la boucle de scan ne visite que les artistes rendus par /me/following, une telle
-// ligne n'est plus jamais remplie : elle reste « Artiste inconnu » à vie.
-// `spotifyArtistsByIds` tranche la question posée par l'utilisateur (« ont-ils supprimé
-// leur compte ? ») : /v1/artists renvoie `null` À LA PLACE de l'objet pour un id qui
-// n'existe plus côté Spotify, en gardant l'ordre des ids demandés.
-// ⚠ 50 ids max par requête (au-delà : 400).
-const SPOTIFY_IDS_MAX = 50;
-async function spotifyArtistsByIds(ids) {
-  const data = await apiGet(`https://api.spotify.com/v1/artists?ids=${ids.join(',')}`);
-  if (data?.rate_limited) return { rateLimited: true };
-  return { list: Array.isArray(data?.artists) ? data.artists : null };
-}
 // ⚠ 13.11.9 — S'ABONNER / SE DÉSABONNER PASSE PAR /me/library, PLUS PAR /me/following.
 // `PUT` et `DELETE /me/following` ont été SUPPRIMÉS par la migration de février 2026 — la
 // même qui avait déjà emporté `/me/tracks` (voir le bloc LIBRARY plus haut) : le suivi
@@ -2708,7 +2693,7 @@ const spotifyFollowArtists = ids =>
 // n'a pas de ligne → on en crée une avec la sentinelle FULL_SCRAPE_FROM, celle-là même qui
 // vaut « jamais scrapé » pour la boucle : un réabonnement repartira sur toute sa discographie.
 // Le désabonnement Spotify exige le scope `user-follow-modify` (403 sur un jeton ancien) ;
-// comme pour « 🗑 Supprimer », l'écriture LOCALE se fait quand même — l'utilisateur voit
+// l'écriture LOCALE se fait quand même — l'utilisateur voit
 // alors le message qui lui dit de se reconnecter.
 async function artistUnfollowKeepData(a) {
   let refused = false, sent = false, why = '';
@@ -2963,6 +2948,16 @@ async function initDB() {
   // suivie au moment du scan. Un `following` à 0 ne peut venir que d'un désabonnement
   // constaté après coup (bouton ⊘, ou balayage de fin de scan complet).
   try { _db.run("ALTER TABLE artists_scraped ADD COLUMN following INTEGER DEFAULT 1"); } catch {}
+  // 🧹 Tri des Following (`ArtistsTriPanel`). `last_release_date` = sortie la plus récente vue
+  // (scan ou `artistLastReleaseFetch`), format Spotify YYYY[-MM[-DD]] ; '' = aucune sortie.
+  // `last_liked_at` = jour du dernier like (posé par 🔀 Delta, case `DELTA_FILL_LIKED_LS`) ;
+  // '' = aucun titre liké, NULL = jamais rempli. Jamais régressés à la restauration.
+  try { _db.run("ALTER TABLE artists_scraped ADD COLUMN last_release_date TEXT"); } catch {}
+  try { _db.run("ALTER TABLE artists_scraped ADD COLUMN last_liked_at TEXT"); } catch {}
+  // Ligne SANS nom (antérieure à la colonne `name`) ou introuvable : compte Spotify supprimé
+  // (demande utilisateur : « tu tej »). Un artiste encore suivi revient avec son nom au
+  // prochain début de boucle (`INSERT OR IGNORE` depuis /me/following).
+  try { _db.run("DELETE FROM artists_scraped WHERE name IS NULL OR TRIM(name) = '' OR last_scan_status = 'gone'"); } catch {}
   // Mémoire des titres purgés : le DELETE de la purge fait sortir l'URI de `tracks`, et un
   // re-scan du même album (cutoff tronqué au jour, scan partiel non terminé…) réinsérait le
   // titre comme NON écouté. Table minuscule (une URI par ligne), alimentée par purgeListened
@@ -3196,6 +3191,9 @@ function loadArtistsFromDB() {
       // ⚠ `!== 0` et non `=== 1` : une colonne absente (base d'avant la migration, ligne
       // restaurée d'une vieille sauvegarde) vaut `undefined` → l'artiste est réputé SUIVI.
       following:        r.following !== 0,
+      // null = inconnu (jamais rempli) ; '' = aucune sortie / aucun like (voir initDB)
+      lastReleaseDate:  r.last_release_date ?? null,
+      lastLikedAt:      r.last_liked_at ?? null,
     };
   });
 }
@@ -5255,14 +5253,17 @@ function StoreProvider({ children }) {
             if (artistFeedItems.length) setFeed(F => [...F, ...artistFeedItems].slice(0, 1000));
             if (firstScrape || resumed) log(`★ ${artist.name} · scan terminé — ${dailyCount - costFrom} unité(s) de quota (${dailyCount}/${QUOTA_MAX})`, 'info');
 
+            // Sortie la plus récente de la liste lue (scan incrémental : page 1 de chaque groupe,
+            // déjà triée du plus récent au plus ancien) → `last_release_date` (🧹 Tri des Following).
+            const lastRel = albumsData.items.reduce((m, x) => (x?.release_date && x.release_date > m ? x.release_date : m), '') || null;
             // Date de scan avancée UNIQUEMENT si la liste d'albums a bien été lue —
             // sinon la fenêtre de scan serait brûlée sans avoir rien scanné (sorties perdues à jamais)
             // UPSERT (et non INSERT OR REPLACE qui efface la ligne) : total_tracks_added et
             // scan_count sont CUMULÉS, les métadonnées artiste sont rafraîchies à chaque scan.
             dbRun(
               `INSERT INTO artists_scraped
-                 (spotify_id, last_scraped_at, name, image_url, popularity, followers, genres, spotify_url, last_release_count, total_tracks_added, last_scan_status, scan_count)
-               VALUES (?, datetime('now'), ?, ?, ?, ?, ?, ?, ?, ?, 'ok', 1)
+                 (spotify_id, last_scraped_at, name, image_url, popularity, followers, genres, spotify_url, last_release_count, total_tracks_added, last_scan_status, scan_count, last_release_date)
+               VALUES (?, datetime('now'), ?, ?, ?, ?, ?, ?, ?, ?, 'ok', 1, ?)
                ON CONFLICT(spotify_id) DO UPDATE SET
                  last_scraped_at    = datetime('now'),
                  name               = excluded.name,
@@ -5275,7 +5276,10 @@ function StoreProvider({ children }) {
                  total_tracks_added = total_tracks_added + excluded.total_tracks_added,
                  last_scan_status   = 'ok',
                  scan_count         = scan_count + 1,
-                 following          = 1`,
+                 following          = 1,
+                 last_release_date  = CASE WHEN excluded.last_release_date IS NULL THEN last_release_date
+                                          WHEN last_release_date IS NULL OR excluded.last_release_date > last_release_date
+                                          THEN excluded.last_release_date ELSE last_release_date END`,
               [
                 artist.id,
                 artist.name || null,
@@ -5286,6 +5290,7 @@ function StoreProvider({ children }) {
                 artist.external_urls?.spotify || null,
                 artistReleases,
                 artistTracks,
+                lastRel,
               ]
             );
           } else {
@@ -28629,7 +28634,7 @@ function buildBackup() {
   try { stats = dbGet("SELECT * FROM stats WHERE id = 1"); } catch {}
   try {
     artists = dbAll(
-      "SELECT spotify_id, name, last_scraped_at, scan_count, total_tracks_added, last_release_count, last_scan_status, following FROM artists_scraped ORDER BY last_scraped_at DESC"
+      "SELECT spotify_id, name, last_scraped_at, scan_count, total_tracks_added, last_release_count, last_scan_status, following, last_release_date, last_liked_at FROM artists_scraped ORDER BY last_scraped_at DESC"
     );
   } catch {}
   // Musique : TOUTES les pistes (feed en attente `listened=0` + historique `listened=1`),
@@ -29190,24 +29195,35 @@ function applyBackup(data) {
   let artistsRestored = 0, statsRestored = false;
   for (const a of (Array.isArray(data.artists) ? data.artists : [])) {
     if (!a?.spotify_id || !a?.last_scraped_at) continue;
+    // Sans nom ou introuvable : purgé par initDB, ne pas le ressusciter depuis un vieux fichier.
+    if (!a.name || !String(a.name).trim() || a.last_scan_status === 'gone') continue;
+    const relD = typeof a.last_release_date === 'string' ? a.last_release_date.slice(0, 10) : null;
+    const likD = typeof a.last_liked_at === 'string' ? a.last_liked_at.slice(0, 10) : null;
     try {
       dbRun(
         // ⚠ `following` au MIN et non au MAX : un désabonnement est une DÉCISION, la perdre
         // remettrait l'artiste dans la file de scraping. Aucun risque de le geler pour
         // autant — un scan complet qui le revoit dans /me/following repose 1. Une sauvegarde
         // d'avant 13.4.7 n'a pas le champ ⇒ 1 ⇒ MIN() garde la valeur locale.
-        `INSERT INTO artists_scraped (spotify_id, last_scraped_at, name, last_release_count, total_tracks_added, last_scan_status, scan_count, following)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        // ⚠ Dates du Tri au MAX, en gardant la valeur connue (MAX(x, NULL) = NULL en SQLite).
+        `INSERT INTO artists_scraped (spotify_id, last_scraped_at, name, last_release_count, total_tracks_added, last_scan_status, scan_count, following, last_release_date, last_liked_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(spotify_id) DO UPDATE SET
            last_scraped_at    = MAX(last_scraped_at, excluded.last_scraped_at),
            name               = COALESCE(name, excluded.name),
            last_release_count = MAX(last_release_count, excluded.last_release_count),
            total_tracks_added = MAX(total_tracks_added, excluded.total_tracks_added),
            scan_count         = MAX(scan_count, excluded.scan_count),
-           following          = MIN(COALESCE(following, 1), excluded.following)`,
+           following          = MIN(COALESCE(following, 1), excluded.following),
+           last_release_date  = CASE WHEN excluded.last_release_date IS NULL THEN last_release_date
+                                     WHEN last_release_date IS NULL THEN excluded.last_release_date
+                                     ELSE MAX(last_release_date, excluded.last_release_date) END,
+           last_liked_at      = CASE WHEN excluded.last_liked_at IS NULL THEN last_liked_at
+                                     WHEN last_liked_at IS NULL THEN excluded.last_liked_at
+                                     ELSE MAX(last_liked_at, excluded.last_liked_at) END`,
         [a.spotify_id, a.last_scraped_at, a.name || null, a.last_release_count || 0,
          a.total_tracks_added || 0, a.last_scan_status || null, a.scan_count || 0,
-         a.following === 0 ? 0 : 1]
+         a.following === 0 ? 0 : 1, relD, likD]
       );
       artistsRestored++;
     } catch {}
@@ -32819,6 +32835,13 @@ const APROPOS_COLORS = { general:'#b06cf5', modules:'#8a7bf5', auth:'#5a9bff', a
 // ⚠ À TENIR À JOUR À CHAQUE COMMIT qui bumpe APP_VERSION : ajouter l'entrée en tête (même
 // `v` que APP_VERSION) et retirer la 6e. Texte pour l'utilisateur, pas le détail technique.
 const RELEASE_NOTES = [
+  { v:'13.21.266', date:'2026-12-02', title:'🧹 Artistes suivis : tri des abonnements', items:[
+    'Les artistes sans nom ou introuvables (compte Spotify supprimé) sont retirés de la liste, avec le bouton Identifier.',
+    'Le filtre est une liste déroulante. Nouveau choix 🧹 Tri des Following : 🕰 Dernier son (aucune sortie depuis N ans) et ❤ Dernier son liké (aucun like depuis N ans).',
+    'Dernier son : date relevée à chaque scan ; 🔎 cherche sur Spotify celles qui manquent (50 artistes par clic).',
+    'Dernier son liké : coche « ❤ Remplir Last son liké ? » dans 🔀 Delta puis lance l’analyse.',
+    '⊘ sur une ligne te désabonne aussi sur Spotify, ↺ annule.',
+  ] },
   { v:'13.21.265', date:'2026-11-30', title:'💰 Finance : le classeur à jour', items:[
     '↻ Actualiser lit de nouveau le Finance.xlsx actuel : l’ancien, envoyé à la corbeille quand tu l’as remplacé, n’est plus relu (il donnait le mois précédent).',
     'Les colonnes renommées du classeur sont relues : Capital financier, Épargne retenue, Rendement réel 12 mois.',
@@ -32836,10 +32859,6 @@ const RELEASE_NOTES = [
     'Musique → ⚙ Scraping : nouveau bouton à gauche de « Lancer » pour choisir 🐢 Scrapping Lent ou ⚡ Scrapping Violent.',
     'Lent (par défaut) : chaque requête compte dans le quota de 100, avec une pause entre deux, comme jusqu’ici.',
     'Violent : l’ancienne façon, seules les pages d’albums comptent et les titres partent sans pause. Plus rapide, mais Spotify peut bloquer 24 h (429).',
-  ] },
-  { v:'13.21.261', date:'2026-11-25', title:'🔄 Réinitialiser le quota lève aussi le blocage 429', items:[
-    'À propos → 🔄 Réinitialiser le quota 24h efface aussi le blocage de 24 h posé par un 429 Spotify : synchro, lecteur et lecture d’un titre repartent tout de suite.',
-    'Le bouton affiche « bloqué » pendant un blocage 429 comme pendant un quota atteint.',
   ] },
 ];
 
@@ -67027,20 +67046,20 @@ const artistNeverScraped = a => !a.scanCount && (!a.lastScrapedAt || a.lastScrap
 // ARTISTS PANEL — liste des artistes scrapés + filtres
 // (id, dernière date de scraping + métadonnées gratuites de l'API Spotify)
 // ════════════════════════════════════════════════
+// Filtre de « Artistes suivis » (liste déroulante). 'tri' n'est pas un filtre : il remplace la
+// liste par les collapses de `ArtistsTriPanel`.
+const ARTIST_STATUS_OPTS = [['all','Tous'],['ok','✓ OK'],['never','🆕 Pas encore scrapé'],['partial','⏳ Partiel'],
+  ['error','⚠ Erreur'],['off','⊘ Désabonnés'],['tri','🧹 Tri des Following']];
+
 function ArtistsPanel() {
   const { artists, reloadArtists, offline } = useStore();
   const [search,   setSearch]   = React.useState('');
   const [sortBy,   setSortBy]   = React.useState('recent');
-  const [status,   setStatus]   = React.useState('all'); // 'all' | 'ok' | 'never' | 'partial' | 'error' | 'gone' | 'off'
-  const [busy,     setBusy]     = React.useState('');    // '' | 'resolve' | 'purge'
-  const [msg,      setMsg]      = React.useState('');    // compte-rendu de la dernière action
+  const [status,   setStatus]   = React.useState('all'); // clé de ARTIST_STATUS_OPTS
+  const tri = status === 'tri';
   const filtersOn = search.trim() || sortBy !== 'recent' || status !== 'all';
   const reset = () => { setSearch(''); setSortBy('recent'); setStatus('all'); };
 
-  // « Artiste inconnu » = ligne SANS nom (voir spotifyArtistsByIds). `gone` = Spotify a
-  // répondu qu'il ne connaît plus cet id → la page de l'artiste n'existe plus.
-  const unknown = React.useMemo(() => (artists || []).filter(a => !a.name && a.lastScanStatus !== 'gone'), [artists]);
-  const gone    = React.useMemo(() => (artists || []).filter(a => a.lastScanStatus === 'gone'), [artists]);
   // ⊘ Désabonnés : plus dans /me/following, donc hors du X/X de la synchro — mais leur ligne
   // (date du dernier scrap, compteurs) est gardée pour un éventuel réabonnement.
   const unfollowed = React.useMemo(() => (artists || []).filter(a => a.following === false), [artists]);
@@ -67056,76 +67075,6 @@ function ArtistsPanel() {
     return r;
   }, [reloadArtists]);
 
-  // Demande à Spotify qui sont les lignes sans nom : celles qu'il connaît encore sont
-  // remplies (nom, photo, genres…), les autres passent en statut 'gone'.
-  const resolveUnknown = async () => {
-    if (busy || !unknown.length) return;
-    setBusy('resolve'); setMsg('');
-    let found = 0, missing = 0, stopped = '';
-    for (let i = 0; i < unknown.length; i += SPOTIFY_IDS_MAX) {
-      const batch = unknown.slice(i, i + SPOTIFY_IDS_MAX);
-      let r = null;
-      // apiGet THROW sur 429 — sans ce try, l'identification casserait au lieu de s'arrêter
-      try { r = await spotifyArtistsByIds(batch.map(a => a.id)); }
-      catch { stopped = 'Spotify limite les requêtes (rate limit) — réessaie dans quelques minutes.'; break; }
-      if (r.rateLimited) { stopped = 'Spotify limite les requêtes (rate limit) — réessaie dans quelques minutes.'; break; }
-      if (!r.list)       { stopped = 'Réponse inattendue de Spotify — rien n\'a été modifié.'; break; }
-      r.list.forEach((ar, k) => {
-        const id = batch[k] && batch[k].id;
-        if (!id) return;
-        if (ar && ar.id) {
-          try {
-            dbRun(
-              "UPDATE artists_scraped SET name = ?, image_url = ?, popularity = ?, followers = ?, genres = ?, spotify_url = ? WHERE spotify_id = ?",
-              [ar.name || null, ar.images?.[1]?.url || ar.images?.[0]?.url || null, ar.popularity ?? null,
-               ar.followers?.total ?? null, JSON.stringify(ar.genres || []), ar.external_urls?.spotify || null, id]
-            );
-            found++;
-          } catch {}
-        } else {
-          try { dbRun("UPDATE artists_scraped SET last_scan_status = 'gone' WHERE spotify_id = ?", [id]); missing++; } catch {}
-        }
-      });
-    }
-    if (found || missing) { try { await saveDB(); } catch {} reloadArtists(); }
-    setBusy('');
-    setMsg(stopped || `${found} artiste(s) identifié(s) · ${missing} introuvable(s) sur Spotify.`);
-  };
-
-  // Supprime les introuvables : ligne locale (donc plus jamais scrapés) + désabonnement
-  // Spotify. ⚠ La suppression locale est INCONDITIONNELLE — un jeton sans
-  // `user-follow-modify` fait échouer le désabonnement, la ligne n'en sert pas plus.
-  const purgeGone = async () => {
-    if (busy || !gone.length) return;
-    const ids = gone.map(a => a.id);
-    if (!confirm(`Supprimer ${ids.length} artiste(s) introuvable(s) ?\n\nIls disparaissent de cette liste (et donc des artistes à scraper) et sont retirés de tes abonnements Spotify.\nLes titres déjà enregistrés en base ne bougent pas.`)) return;
-    setBusy('purge'); setMsg('');
-    let refused = false, sent = 0;
-    // ⚠ 13.11.9 — Lot de LIBRARY_URIS_MAX et non SPOTIFY_IDS_MAX : depuis le passage à
-    // /me/library, le plafond est 40 URIs, pas les 50 ids que tolérait /me/following.
-    // Le 50 reste juste au-dessus, pour /v1/artists?ids= (bouton « 🔍 Identifier »).
-    for (let i = 0; i < ids.length; i += LIBRARY_URIS_MAX) {
-      let r = null;
-      try { r = await spotifyUnfollowArtists(ids.slice(i, i + LIBRARY_URIS_MAX)); } catch {}
-      if (r && r.ok) sent += Math.min(LIBRARY_URIS_MAX, ids.length - i);
-      else if (r && r.error === 'forbidden') refused = true;
-    }
-    try {
-      ids.forEach(id => dbRun("DELETE FROM artists_scraped WHERE spotify_id = ?", [id]));
-      await saveDB();
-    } catch {}
-    reloadArtists();
-    setBusy('');
-    setMsg(refused
-      ? `${ids.length} ligne(s) supprimée(s) localement. Spotify a refusé le désabonnement (403) — si tu viens de te reconnecter, ce n'est pas la permission « user-follow-modify ».`
-      : `${ids.length} artiste(s) supprimé(s) · ${sent} désabonnement(s) envoyé(s) à Spotify.`);
-  };
-  const actBtn = (color, on = true) => ({
-    background: on ? color + '18' : 'none', border: `1px solid ${on ? color + '55' : C.border}`,
-    borderRadius: 6, padding: '5px 10px', cursor: on ? 'pointer' : 'default',
-    color: on ? color : C.dim, fontSize: 10.5, fontWeight: 700, opacity: on ? 1 : 0.5,
-  });
-
   const view = React.useMemo(() => {
     let r = (artists || []).filter(a => {
       // Un « jamais scanné » sans statut n'est pas OK : il porte le badge JAMAIS SCANNÉ.
@@ -67133,7 +67082,6 @@ function ArtistsPanel() {
       if (status === 'never'   && !artistNeverScraped(a)) return false;
       if (status === 'partial' && a.lastScanStatus !== 'partial') return false;
       if (status === 'error'   && a.lastScanStatus !== 'error') return false;
-      if (status === 'gone'    && a.lastScanStatus !== 'gone') return false;
       // ⊘ Désabonnés : ligne gardée pour ses données, jamais rescannée tant qu'on ne se
       // réabonne pas sur Spotify. C'est le SEUL filtre qui ne regarde pas `last_scan_status`.
       if (status === 'off'     && a.following !== false) return false;
@@ -67151,12 +67099,8 @@ function ArtistsPanel() {
     });
   }, [artists, search, sortBy, status]);
 
-  const btnFilter = active => ({
-    background: active ? `${C.accent}22` : 'none',
-    border: active ? `1px solid ${C.accent}55` : `1px solid ${C.border}`,
-    borderRadius: 6, padding: '3px 8px', cursor: 'pointer',
-    color: active ? C.accent : C.muted, fontSize: 10, fontWeight: active ? 700 : 400,
-  });
+  const selStyle = active => ({ background:'#111', border:`1px solid ${active ? C.accent + '77' : C.border}`, borderRadius:6, padding:'3px 7px',
+    fontSize:10, color: active ? C.accent : C.muted, fontWeight: active ? 700 : 400, outline:'none', cursor:'pointer' });
 
   if ((artists || []).length === 0) {
     return (
@@ -67169,57 +67113,22 @@ function ArtistsPanel() {
 
   return (
     <div style={{ display:'flex', flexDirection:'column', gap:8 }}>
-      {/* Artistes sans nom : la réponse à « ont-ils supprimé leur compte ? » ne peut venir
-          que de Spotify, un bouton la lui demande (aucune requête sans clic). */}
-      {unknown.length > 0 && (
-        <div style={{ border:'1px solid #5a3a18', background:'#2a1c08', borderRadius:8, padding:'9px 10px', display:'flex', flexDirection:'column', gap:7 }}>
-          <div style={{ fontSize:10.5, color:'#e0a050', lineHeight:1.55 }}>
-            <b>{unknown.length} artiste(s) sans nom.</b> Ces lignes ont été créées avant que le
-            nom soit enregistré (ou restaurées d'une vieille sauvegarde) : tant qu'un scan
-            complet ne les a pas revues dans tes abonnements, aucun scan ne les remplit.
-            <br/>« Identifier » demande à Spotify qui elles sont — celles dont la page n'existe
-            plus sont marquées <b>Introuvable</b> et peuvent être supprimées.
-          </div>
-          <div>
-            <button onClick={resolveUnknown} disabled={!!busy} style={actBtn('#e0a050', !busy)}>
-              {busy === 'resolve' ? '⏳ Identification…' : `🔍 Identifier (${unknown.length})`}
-            </button>
-          </div>
-        </div>
-      )}
-      {gone.length > 0 && (
-        <div style={{ border:`1px solid ${C.border}`, background:C.surfaceHigh, borderRadius:8, padding:'9px 10px', display:'flex', flexDirection:'column', gap:7 }}>
-          <div style={{ fontSize:10.5, color:C.muted, lineHeight:1.55 }}>
-            <b style={{ color:C.text }}>{gone.length} artiste(s) introuvable(s) sur Spotify</b> — leur page
-            n'existe plus (compte supprimé, ou fusionné avec un autre). Les supprimer les retire
-            de cette liste, donc des artistes à scraper, <b>et de tes abonnements Spotify</b>.
-            Les titres déjà enregistrés en base ne bougent pas.
-          </div>
-          <div>
-            <button onClick={purgeGone} disabled={!!busy} style={actBtn('#e05050', !busy)}>
-              {busy === 'purge' ? '⏳ Suppression…' : `🗑 Supprimer (${gone.length})`}
-            </button>
-          </div>
-        </div>
-      )}
-      {msg && (
-        <div style={{ fontSize:10, color:C.muted, fontFamily:'DM Mono,monospace', lineHeight:1.5, padding:'0 2px' }}>{msg}</div>
-      )}
-      {/* Toolbar : statut + tri + reset */}
+      {/* Toolbar : statut (liste déroulante) + tri + reset */}
       <div style={{ display:'flex', alignItems:'center', gap:6, flexWrap:'wrap' }}>
-        {[['all','Tous'],['ok','✓ OK'],['never','🆕 Pas encore scrapé'],['partial','⏳ Partiel'],['error','⚠ Erreur'],['gone','👻 Introuvable'],['off','⊘ Désabonnés']].map(([k,n]) => (
-          <button key={k} onClick={() => setStatus(k)} style={btnFilter(status===k)}>{n}</button>
-        ))}
+        <select value={status} onChange={e => setStatus(e.target.value)} style={selStyle(status !== 'all')} title="Filtrer les artistes">
+          {ARTIST_STATUS_OPTS.map(([k, n]) => <option key={k} value={k}>{n}</option>)}
+        </select>
         <div style={{ marginLeft:'auto', display:'flex', gap:4, alignItems:'center' }}>
-          <select value={sortBy} onChange={e => setSortBy(e.target.value)}
-            style={{ background:'#111', border:`1px solid ${C.border}`, borderRadius:6, padding:'3px 7px', fontSize:10, color:C.muted, outline:'none', cursor:'pointer' }}>
-            <option value="recent">Scan récent</option>
-            <option value="oldest">Scan ancien</option>
-            <option value="name">Nom A→Z</option>
-            <option value="popularity">Popularité ↓</option>
-            <option value="tracks">Titres ajoutés ↓</option>
-            <option value="scans">Nb de scans ↓</option>
-          </select>
+          {!tri && (
+            <select value={sortBy} onChange={e => setSortBy(e.target.value)} style={selStyle(false)}>
+              <option value="recent">Scan récent</option>
+              <option value="oldest">Scan ancien</option>
+              <option value="name">Nom A→Z</option>
+              <option value="popularity">Popularité ↓</option>
+              <option value="tracks">Titres ajoutés ↓</option>
+              <option value="scans">Nb de scans ↓</option>
+            </select>
+          )}
           {filtersOn && (
             <button onClick={reset} title="Réinitialiser les filtres"
               style={{ width:22, height:22, borderRadius:6, border:`1px solid #5a2020`, background:'#2a0e0e', cursor:'pointer', display:'flex', alignItems:'center', justifyContent:'center', color:'#e05050', fontSize:12, flexShrink:0 }}>
@@ -67229,37 +67138,294 @@ function ArtistsPanel() {
         </div>
       </div>
 
-      {/* Recherche nom / id */}
-      <div style={{ position:'relative' }}>
-        <input type="text" placeholder="Rechercher un artiste (nom ou id)…" value={search}
-          onChange={e => setSearch(e.target.value)}
-          style={{ width:'100%', background:'#111', border:`1px solid ${search ? C.accent : C.border}`, borderRadius:6, padding:'5px 28px 5px 10px', fontSize:11, color:C.text, outline:'none', fontFamily:'inherit', boxSizing:'border-box' }}
-        />
-        {search && (
-          <button onClick={() => setSearch('')}
-            style={{ position:'absolute', right:6, top:'50%', transform:'translateY(-50%)', background:'none', border:'none', cursor:'pointer', color:C.muted, fontSize:14, lineHeight:1, padding:0 }}>
-            ×
-          </button>
-        )}
-      </div>
-
-      <div style={{ fontSize:9, color:C.dim, fontFamily:'DM Mono,monospace', padding:'0 2px' }}>
-        {view.length} / {artists.length} artiste{artists.length > 1 ? 's' : ''}
-        {unfollowed.length > 0 && ` · dont ${unfollowed.length} désabonné(s), conservé(s) mais plus scanné(s)`}
-      </div>
       {!offline && followScope !== true && artists.length > unfollowed.length && (
         <div style={{ fontSize:9.5, color:'#e0a050', fontFamily:'DM Mono,monospace', lineHeight:1.45, padding:'0 2px' }}>
           ⊘ grisé : ton jeton n'a pas (ou pas encore confirmé) la permission « user-follow-modify ». Déconnecte-toi puis reconnecte-toi une fois pour pouvoir te désabonner d'ici.
         </div>
       )}
 
-      {/* Liste */}
-      <div style={{ display:'flex', flexDirection:'column', gap:6 }}>
-        {view.map(a => (
-          <ArtistRow key={a.id} a={a} onUnfollow={unfollow} canFollow={canFollow} offline={!!offline} />
-        ))}
-        {view.length === 0 && <div style={{ fontSize:11, color:C.dim, padding:'20px 0', textAlign:'center', fontFamily:'DM Mono,monospace' }}>Aucun artiste pour ce filtre.</div>}
+      {tri ? (
+        <ArtistsTriPanel artists={artists} onUnfollow={unfollow} canFollow={canFollow} offline={!!offline} reloadArtists={reloadArtists} />
+      ) : (
+        <>
+          {/* Recherche nom / id */}
+          <div style={{ position:'relative' }}>
+            <input type="text" placeholder="Rechercher un artiste (nom ou id)…" value={search}
+              onChange={e => setSearch(e.target.value)}
+              style={{ width:'100%', background:'#111', border:`1px solid ${search ? C.accent : C.border}`, borderRadius:6, padding:'5px 28px 5px 10px', fontSize:11, color:C.text, outline:'none', fontFamily:'inherit', boxSizing:'border-box' }}
+            />
+            {search && (
+              <button onClick={() => setSearch('')}
+                style={{ position:'absolute', right:6, top:'50%', transform:'translateY(-50%)', background:'none', border:'none', cursor:'pointer', color:C.muted, fontSize:14, lineHeight:1, padding:0 }}>
+                ×
+              </button>
+            )}
+          </div>
+
+          <div style={{ fontSize:9, color:C.dim, fontFamily:'DM Mono,monospace', padding:'0 2px' }}>
+            {view.length} / {artists.length} artiste{artists.length > 1 ? 's' : ''}
+            {unfollowed.length > 0 && ` · dont ${unfollowed.length} désabonné(s), conservé(s) mais plus scanné(s)`}
+          </div>
+
+          {/* Liste */}
+          <div style={{ display:'flex', flexDirection:'column', gap:6 }}>
+            {view.map(a => (
+              <ArtistRow key={a.id} a={a} onUnfollow={unfollow} canFollow={canFollow} offline={!!offline} />
+            ))}
+            {view.length === 0 && <div style={{ fontSize:11, color:C.dim, padding:'20px 0', textAlign:'center', fontFamily:'DM Mono,monospace' }}>Aucun artiste pour ce filtre.</div>}
+          </div>
+        </>
+      )}
+    </div>
+  );
+}
+
+// ════════════════════════════════════════════════
+// 🧹 TRI DES FOLLOWING — artistes à qui se désabonner, À LA MAIN (aucun désabonnement auto)
+//   🕰 Dernier son       : aucune sortie depuis N ans (`last_release_date`)
+//   ❤ Dernier son liké  : aucun titre liké depuis N ans (`last_liked_at`, rempli par 🔀 Delta)
+// ⚠ `last_release_date` vient du scan (page 1 de chaque groupe = sorties les plus récentes) ou
+// de `artistLastReleaseFetch`. Sans elle, la base locale (`triLocalReleases`, MAX des
+// `release_date` de `tracks`) ne sert que de PREUVE D'ACTIVITÉ : une sortie récente en base
+// écarte l'artiste, une ancienne ne prouve rien (titres écoutés puis purgés) ⇒ « à vérifier ».
+// État module-level (piège 5 : `StatsCollapse` démonte) ; `done` = désabonnés d'ici pendant la
+// session, gardés affichés (marqués, ↺ pour annuler) pour ne pas faire bouger la liste.
+// ════════════════════════════════════════════════
+const _tri = { busy:false, stop:false, msg:'', relYears:2, likYears:2, done:new Set(), subs:new Set() };
+function triSet(patch) { Object.assign(_tri, patch); _tri.subs.forEach(f => f()); }
+const TRI_YEARS      = [1, 2, 3, 4, 5, 7, 10];
+const TRI_LOOKUP_MAX = 50;    // artistes cherchés par clic (2 requêtes au plus chacun)
+const TRI_GAP_MS     = 400;   // pause entre deux requêtes (comme 🐢 Lent du scraping)
+const TRI_PAGE       = 100;   // lignes rendues avant « + Afficher »
+
+// Jour « N ans avant aujourd'hui » (clé locale, piège 16).
+function triCutoff(years) { const d = new Date(); d.setFullYear(d.getFullYear() - years); return localDayStr(d); }
+// Date Spotify partielle → FIN de sa période (piège 19) : « 2022 » n'est pas plus vieux que le
+// 1er juin 2022.
+function triEnd(d) {
+  if (!d) return '';
+  if (/^\d{4}$/.test(d)) return d + '-12-31';
+  if (/^\d{4}-\d{2}$/.test(d)) return d + '-31';
+  return d.slice(0, 10);
+}
+function triFmt(d, none) {
+  if (!d) return none;
+  if (/^\d{4}$/.test(d)) return d;
+  const x = new Date(d.length === 7 ? d + '-01T12:00:00' : d.slice(0, 10) + 'T12:00:00');
+  if (isNaN(x)) return d;
+  return d.length === 7 ? x.toLocaleDateString('fr-FR', { month:'short', year:'numeric' }) : x.toLocaleDateString('fr-FR');
+}
+// nom d'artiste (minuscules) → release_date la plus récente en base (titres multi-artistes
+// « A, B » des Découvertes comptés pour chacun).
+function triLocalReleases() {
+  const m = new Map();
+  const put = (n, d) => { const k = n.trim().toLowerCase(); if (k && (!m.has(k) || d > m.get(k))) m.set(k, d); };
+  dbAll("SELECT artist_name n, MAX(release_date) d FROM tracks WHERE release_date IS NOT NULL AND release_date != '' GROUP BY artist_name")
+    .forEach(r => { if (!r.n || !r.d) return; put(r.n, r.d); if (r.n.includes(', ')) r.n.split(', ').forEach(p => put(p, r.d)); });
+  return m;
+}
+// Sortie la plus récente d'un artiste : même lecture que le scan incrémental (page 1, plus la
+// page des singles si la 1re n'en a aucun — Spotify range PAR GROUPE). '' = aucune sortie,
+// null = réponse inexploitable. THROW sur 429 (`deltaGuard`).
+async function artistLastReleaseFetch(id) {
+  const base = `https://api.spotify.com/v1/artists/${id}/albums?limit=10&market=FR&include_groups=`;
+  const p = deltaGuard(await apiGet(base + 'album,single'));
+  if (!Array.isArray(p?.items)) return null;
+  const items = [...p.items];
+  if (p.next && !items.some(a => (a.album_group || a.album_type) === 'single')) {
+    await sleep(TRI_GAP_MS);
+    const sp = deltaGuard(await apiGet(base + 'single'));
+    if (!Array.isArray(sp?.items)) return null;
+    items.push(...sp.items);
+  }
+  return items.reduce((m, x) => (x?.release_date && x.release_date > m ? x.release_date : m), '');
+}
+async function triLookupRun(ids, reloadArtists) {
+  if (_tri.busy || !ids.length) return;
+  const todo = ids.slice(0, TRI_LOOKUP_MAX);
+  triSet({ busy:true, stop:false, msg:'' });
+  let found = 0, fail = 0, stopped = '';
+  for (let i = 0; i < todo.length; i++) {
+    if (_tri.stop) { stopped = '⏹ Recherche arrêtée'; break; }
+    triSet({ msg:`Recherche ${i + 1}/${todo.length}…` });
+    let d = null;
+    try { d = await artistLastReleaseFetch(todo[i]); }
+    catch (e) {
+      stopped = String(e?.message || '') === 'RATE_LIMIT'
+        ? '⚠ Spotify limite les requêtes (429) : recherche arrêtée' : '⚠ Spotify injoignable : recherche arrêtée';
+      break;
+    }
+    if (d === null) fail++;
+    else {
+      try { dbRun("UPDATE artists_scraped SET last_release_date = ? WHERE spotify_id = ? AND (last_release_date IS NULL OR last_release_date < ?)", [d, todo[i], d]); found++; } catch { fail++; }
+    }
+    if (i < todo.length - 1) await sleep(TRI_GAP_MS);
+  }
+  if (found) { try { await saveDB(); } catch {} try { reloadArtists(); } catch {} }
+  const left = ids.length - found;
+  triSet({ busy:false, stop:false, msg: (stopped ? stopped + ' · ' : '✓ ')
+    + `${found} date(s) trouvée(s)` + (fail ? `, ${fail} réponse(s) inexploitable(s)` : '')
+    + (left > 0 && !stopped ? ` · ${left} encore à vérifier, relance la recherche` : '') + '.' });
+}
+
+// Une ligne du Tri : ⊘ = désabonnement Spotify + `following = 0` (`artistUnfollowKeepData`),
+// ↺ = réabonnement (annule un ⊘ fait ici).
+const TriRow = React.memo(function TriRow({ a, when, onUnfollow, canFollow, reloadArtists }) {
+  const [busy, setBusy] = React.useState(false);
+  const [msg,  setMsg]  = React.useState('');
+  const off = a.following === false;
+  const click = async () => {
+    if (busy || !canFollow) return;
+    setBusy(true); setMsg('');
+    if (!off) {
+      // ⚠ Marqué AVANT l'appel : `onUnfollow` recharge les artistes, la ligne (désormais
+      // `following = false`) sortirait de la liste et perdrait son message.
+      _tri.done.add(a.id);
+      const r = await onUnfollow(a);
+      if (!r.ok) { _tri.done.delete(a.id); setMsg('Désabonnement non enregistré — la base n\'a pas pu être écrite.'); }
+      else if (r.refused) setMsg(deltaRefusedMsg('le désabonnement', r.why, canFollow));
+      else if (!r.sent)   setMsg('Spotify n\'a pas confirmé le désabonnement — vérifie dans l\'app Spotify.');
+    } else {
+      let r = null;
+      try { r = await spotifyFollowArtists([a.id]); } catch {}
+      if (r && r.ok) {
+        try { dbRun("UPDATE artists_scraped SET following = 1 WHERE spotify_id = ?", [a.id]); await saveDB(); } catch {}
+        reloadArtists();
+      } else setMsg(r && r.error === 'forbidden' ? deltaRefusedMsg('le réabonnement', r.message || '', canFollow) : 'Réabonnement impossible pour le moment.');
+    }
+    setBusy(false);
+  };
+  return (
+    <div style={{ display:'flex', alignItems:'center', gap:9, padding:'6px 4px', opacity: off ? 0.55 : 1 }}>
+      <AlbumArt size={34} letter={(a.name || '?')[0].toUpperCase()} color={off ? '#8a8a8a' : '#6f7bf5'} image={a.image} />
+      <div style={{ flex:1, minWidth:0 }}>
+        <div style={{ display:'flex', alignItems:'center', gap:5 }}>
+          <span style={{ fontSize:12, fontWeight:600, whiteSpace:'nowrap', overflow:'hidden', textOverflow:'ellipsis', color:C.text }}>{a.name}</span>
+          {a.spotifyUrl && (
+            <a href={safeHref(a.spotifyUrl) || undefined} target="_blank" rel="noopener noreferrer" title="Ouvrir sur Spotify"
+              style={{ fontSize:11, color:C.accent, textDecoration:'none', flexShrink:0 }}>↗</a>
+          )}
+        </div>
+        <div style={{ fontSize:9.5, color: off ? '#a78bda' : C.muted, fontFamily:'DM Mono,monospace' }}>{off ? '⊘ désabonné · ' : ''}{when}</div>
+        {msg && <div style={{ fontSize:9.5, color:'#e0a050', fontFamily:'DM Mono,monospace', lineHeight:1.45, marginTop:2 }}>{msg}</div>}
       </div>
+      <button onClick={click} disabled={busy || !canFollow}
+        title={!canFollow ? 'Désactivé : permission « user-follow-modify » absente ou hors ligne'
+          : off ? 'Se réabonner sur Spotify' : 'Se désabonner sur Spotify (la ligne et ses données de scraping sont conservées)'}
+        style={{ flexShrink:0, width:30, height:26, background:'none', borderRadius:6, fontFamily:'inherit', fontSize:12, fontWeight:700,
+          border:`1px solid ${(busy || !canFollow) ? C.border : off ? '#a78bda55' : '#e0505055'}`,
+          color: (busy || !canFollow) ? C.dim : off ? '#a78bda' : '#e05050',
+          opacity: canFollow ? 1 : 0.45, cursor: (busy || !canFollow) ? 'default' : 'pointer' }}>
+        {busy ? '⏳' : off ? '↺' : '⊘'}
+      </button>
+    </div>
+  );
+});
+
+function TriList({ rows, empty, ...rest }) {
+  const [max, setMax] = React.useState(TRI_PAGE);
+  if (!rows.length) return <div style={{ fontSize:11, color:C.dim, fontFamily:'DM Mono,monospace', padding:'12px 0', textAlign:'center' }}>{empty}</div>;
+  return (
+    <div style={{ display:'flex', flexDirection:'column' }}>
+      {rows.slice(0, max).map(r => <TriRow key={r.a.id} a={r.a} when={r.when} {...rest} />)}
+      {rows.length > max && (
+        <button onClick={() => setMax(m => m + TRI_PAGE * 2)}
+          style={{ marginTop:8, background:'none', border:`1px solid ${C.border}`, color:C.muted, borderRadius:8, padding:'7px 12px', fontSize:11, cursor:'pointer', fontFamily:'inherit' }}>
+          + Afficher les {rows.length - max} artistes restants
+        </button>
+      )}
+    </div>
+  );
+}
+
+function TriYears({ value, onChange, lead }) {
+  return (
+    <div style={{ display:'flex', alignItems:'center', gap:6, fontSize:10.5, color:C.muted, flexWrap:'wrap' }}>
+      <span>{lead}</span>
+      <select value={value} onChange={e => onChange(Number(e.target.value))}
+        style={{ background:'#111', border:`1px solid ${C.border}`, borderRadius:6, padding:'3px 7px', fontSize:10.5, color:C.text, outline:'none', cursor:'pointer' }}>
+        {TRI_YEARS.map(n => <option key={n} value={n}>{n} an{n > 1 ? 's' : ''}</option>)}
+      </select>
+    </div>
+  );
+}
+
+function ArtistsTriPanel({ artists, onUnfollow, canFollow, offline, reloadArtists }) {
+  const [, force] = React.useReducer(x => x + 1, 0);
+  React.useEffect(() => { _tri.subs.add(force); return () => { _tri.subs.delete(force); }; }, []);
+  const { busy, msg, relYears, likYears } = _tri;
+  const doneN = _tri.done.size;
+  const local = React.useMemo(() => { try { return triLocalReleases(); } catch { return new Map(); } }, [artists]);
+  // Suivis + ceux désabonnés d'ici pendant la session (marqués sur place).
+  const pool = React.useMemo(() => (artists || []).filter(a => a.name && (a.following !== false || _tri.done.has(a.id))), [artists, doneN]);
+  const byOld = (x, y) => x.d.localeCompare(y.d) || x.a.name.localeCompare(y.a.name, 'fr', { sensitivity:'base' });
+
+  const relCut = triCutoff(relYears);
+  const rel = React.useMemo(() => {
+    const old = [], unsure = [];
+    for (const a of pool) {
+      if (a.lastReleaseDate != null) {
+        if (triEnd(a.lastReleaseDate) < relCut) old.push({ a, d: triEnd(a.lastReleaseDate), when: 'dernier son : ' + triFmt(a.lastReleaseDate, 'aucune sortie') });
+        continue;
+      }
+      const loc = local.get(a.name.trim().toLowerCase());
+      if (loc && triEnd(loc) >= relCut) continue;   // sortie récente PROUVÉE par la base
+      if (a.following !== false) unsure.push(a.id);
+    }
+    return { old: old.sort(byOld), unsure };
+  }, [pool, local, relCut]);
+
+  const likCut = triCutoff(likYears);
+  const lik = React.useMemo(() => {
+    const old = []; let unknown = 0;
+    for (const a of pool) {
+      if (a.lastLikedAt == null) { unknown++; continue; }
+      if (a.lastLikedAt === '' || a.lastLikedAt < likCut)
+        old.push({ a, d: a.lastLikedAt, when: a.lastLikedAt ? 'dernier like : ' + triFmt(a.lastLikedAt, '') : 'aucun titre liké' });
+    }
+    return { old: old.sort(byOld), unknown };
+  }, [pool, likCut]);
+  const likFilled = lik.unknown < pool.length;
+
+  const rowProps = { onUnfollow, canFollow, reloadArtists };
+  const note = { fontSize:10, color:C.dim, fontFamily:'DM Mono,monospace', lineHeight:1.5 };
+  const cnt = n => <span style={{ color:C.dim, fontWeight:400 }}>· {n}</span>;
+  return (
+    <div style={{ display:'flex', flexDirection:'column', gap:8 }}>
+      <div style={note}>Rien n'est fait tout seul : ⊘ te désabonne sur Spotify, ↺ annule.</div>
+      <StatsCollapse defaultOpen={false} color="#6f7bf5" title={<span>🕰 DERNIER SON {cnt(rel.old.length)}</span>}>
+        <div style={{ display:'flex', flexDirection:'column', gap:8 }}>
+          <TriYears value={relYears} onChange={n => triSet({ relYears: n })} lead="Aucune sortie depuis plus de" />
+          {rel.unsure.length > 0 && (
+            <div style={{ display:'flex', alignItems:'center', gap:8, flexWrap:'wrap' }}>
+              <button onClick={() => busy ? triSet({ stop:true }) : triLookupRun(rel.unsure, reloadArtists)} disabled={!busy && offline}
+                title="Lit la dernière sortie sur Spotify (1 à 2 requêtes par artiste, 50 artistes par clic)"
+                style={{ background:'#6f7bf518', border:'1px solid #6f7bf555', color:'#6f7bf5', borderRadius:8, padding:'6px 11px', fontSize:10.5, fontWeight:700,
+                  cursor: (!busy && offline) ? 'default' : 'pointer', opacity: (!busy && offline) ? 0.5 : 1, fontFamily:'inherit' }}>
+                {busy ? '⏹ Arrêter' : `🔎 Chercher la date de ${Math.min(rel.unsure.length, TRI_LOOKUP_MAX)} artiste(s)`}
+              </button>
+              <span style={note}>{rel.unsure.length} artiste(s) sans date connue{busy && msg ? ` · ${msg}` : ''}</span>
+            </div>
+          )}
+          {!busy && msg && <div style={{ ...note, color: msg[0] === '⚠' ? '#f5a623' : C.dim }}>{msg}</div>}
+          <TriList rows={rel.old} empty={`Aucun artiste suivi sans sortie depuis ${relYears} an${relYears > 1 ? 's' : ''}.`} {...rowProps} />
+        </div>
+      </StatsCollapse>
+      <StatsCollapse defaultOpen={false} color="#e05050" title={<span>❤ DERNIER SON LIKÉ {likFilled ? cnt(lik.old.length) : null}</span>}>
+        <div style={{ display:'flex', flexDirection:'column', gap:8 }}>
+          {!likFilled ? (
+            <div style={{ ...note, color:'#e0a050' }}>
+              Pas encore rempli : dans 🔀 Delta, coche « ❤ Remplir Last son liké ? » puis lance l'analyse.
+            </div>
+          ) : (
+            <>
+              <TriYears value={likYears} onChange={n => triSet({ likYears: n })} lead="Aucun titre liké depuis plus de" />
+              {lik.unknown > 0 && <div style={note}>{lik.unknown} artiste(s) sans info (suivis après le dernier remplissage) : relance 🔀 Delta case cochée.</div>}
+              <TriList rows={lik.old} empty={`Aucun artiste suivi sans like depuis ${likYears} an${likYears > 1 ? 's' : ''}.`} {...rowProps} />
+            </>
+          )}
+        </div>
+      </StatsCollapse>
     </div>
   );
 }
@@ -67272,26 +67438,21 @@ const ArtistRow = React.memo(function ArtistRow({ a, onUnfollow, canFollow, offl
   const [msg,  setMsg]  = React.useState('');   // survit au rechargement (même clé = même ligne)
   const err     = a.lastScanStatus === 'error';
   const partial = a.lastScanStatus === 'partial';
-  const gone    = a.lastScanStatus === 'gone';
   // Désabonné : ligne CONSERVÉE mais plus jamais scannée (voir artistUnfollowKeepData).
   const unfollowed = a.following === false;
   // Jamais scrapé : ligne créée par un désabonnement avant que la boucle n'ait eu le temps
   // de visiter l'artiste (quota 100/jour) — sa date est la sentinelle, pas un vrai scan.
   const never = artistNeverScraped(a);
-  // Couleur + libellé du badge selon le statut (erreur rouge, partiel orange, ok vert,
-  // introuvable gris : l'id a été refusé par /v1/artists, la page n'existe plus)
-  const badge = gone
-    ? { txt:'INTROUVABLE', fg:'#8a8a8a', bg:'#161616', bd:'#2e2e2e' }
-    : err
-      ? { txt:'ERREUR',  fg:'#e05050', bg:'#2a0e0e', bd:'#5a2020' }
-      : partial
-        ? { txt:'PARTIEL', fg:'#e0a050', bg:'#2a1c08', bd:'#5a3a18' }
-        : never
-          ? { txt:'JAMAIS SCANNÉ', fg:'#8a8a8a', bg:'#161616', bd:'#2e2e2e' }
-          : { txt:'OK',      fg:C.accent, bg:`${C.accent}18`, bd:`${C.accent}40` };
-  const artColor = gone || unfollowed || never ? '#8a8a8a' : err ? '#e05050' : partial ? '#e0a050' : C.accent;
-  // ⊘ Pas pour un introuvable : Spotify ne connaît plus l'id, « 🗑 Supprimer » s'en charge.
-  const canUnfollow = !!onUnfollow && !unfollowed && !gone;
+  // Couleur + libellé du badge selon le statut (erreur rouge, partiel orange, ok vert)
+  const badge = err
+    ? { txt:'ERREUR',  fg:'#e05050', bg:'#2a0e0e', bd:'#5a2020' }
+    : partial
+      ? { txt:'PARTIEL', fg:'#e0a050', bg:'#2a1c08', bd:'#5a3a18' }
+      : never
+        ? { txt:'JAMAIS SCANNÉ', fg:'#8a8a8a', bg:'#161616', bd:'#2e2e2e' }
+        : { txt:'OK',      fg:C.accent, bg:`${C.accent}18`, bd:`${C.accent}40` };
+  const artColor = unfollowed || never ? '#8a8a8a' : err ? '#e05050' : partial ? '#e0a050' : C.accent;
+  const canUnfollow = !!onUnfollow && !unfollowed;
   const unfollowClick = async () => {
     if (busy || !canUnfollow || !canFollow) return;
     if (!confirm(`Se désabonner de ${a.name || 'cet artiste'} ?\n\nIl sort de tes abonnements Spotify et ne sera plus scanné.\nSa ligne reste ici avec sa date de dernier scraping : si tu te réabonnes un jour, le scan repart de cette date au lieu de tout reprendre.`)) return;
@@ -67308,14 +67469,13 @@ const ArtistRow = React.memo(function ArtistRow({ a, onUnfollow, canFollow, offl
       <div style={{ flex:1, minWidth:0 }}>
         <div style={{ display:'flex', alignItems:'center', gap:6 }}>
           <div style={{ fontSize:13, fontWeight:700, whiteSpace:'nowrap', overflow:'hidden', textOverflow:'ellipsis', color:C.text }}>
-            {a.name || <span style={{ color:C.muted, fontStyle:'italic' }}>Artiste inconnu</span>}
+            {a.name}
           </div>
           {a.spotifyUrl && (
             <a href={safeHref(a.spotifyUrl) || undefined} target="_blank" rel="noopener noreferrer" title="Ouvrir sur Spotify"
               style={{ fontSize:11, color:C.accent, textDecoration:'none', flexShrink:0 }}>↗</a>
           )}
-          <span title={gone ? 'Spotify ne connaît plus cet identifiant : la page de l’artiste n’existe plus'
-              : partial ? 'Scan interrompu (429) — titres ajoutés mais artiste pas terminé, sera repris à la prochaine synchro' : undefined}
+          <span title={partial ? 'Scan interrompu (429) — titres ajoutés mais artiste pas terminé, sera repris à la prochaine synchro' : undefined}
             style={{ marginLeft:'auto', flexShrink:0, fontSize:8, fontWeight:700, letterSpacing:'0.04em', padding:'2px 6px', borderRadius:5,
             background: badge.bg, color: badge.fg, border:`1px solid ${badge.bd}` }}>
             {badge.txt}
@@ -67513,13 +67673,16 @@ function deltaTrack(t) {
 // Un titre à deux artistes compte 1 pour chacun. ⚠ L'objet artiste d'une piste est la forme
 // SIMPLIFIÉE de l'API : un id et un nom, ni image ni genres — d'où la vignette à initiale et
 // l'URL reconstruite depuis l'id à l'affichage.
-function deltaCountArtists(raw, map) {
+// `at` (likés seulement) = `added_at` de l'entrée : `last` garde le plus récent par artiste
+// (❤ Dernier son liké du 🧹 Tri des Following, voir `artistsApplyLastLiked`).
+function deltaCountArtists(raw, map, at) {
   if (!map || !raw) return;
   for (const a of (raw.artists || [])) {
     if (!a?.id) continue;
-    const cur = map.get(a.id);
+    let cur = map.get(a.id);
     if (cur) { cur.count++; if (cur.name === '(sans nom)' && a.name) cur.name = a.name; }
-    else map.set(a.id, { id: a.id, name: a.name || '(sans nom)', count: 1 });
+    else { cur = { id: a.id, name: a.name || '(sans nom)', count: 1 }; map.set(a.id, cur); }
+    if (typeof at === 'string' && at && (!cur.last || at > cur.last)) cur.last = at;
   }
 }
 
@@ -67563,7 +67726,7 @@ async function deltaFetchLiked(onProgress, artistSink) {
         if (!sample) sample = deltaSample(it);
         const raw = deltaEntry(it);
         const t   = deltaTrack(raw);
-        if (t && !seen.has(t.uri)) { seen.add(t.uri); out.push(t); deltaCountArtists(raw, artistSink); }
+        if (t && !seen.has(t.uri)) { seen.add(t.uri); out.push(t); deltaCountArtists(raw, artistSink, it?.added_at); }
       }
       pages++;
       onProgress?.(out.length);
@@ -67748,7 +67911,7 @@ async function deltaScan(onProgress, fol) {
   onProgress('Lecture de tes abonnements…');
   const fMeta = {};
   const followed = await deltaFetchFollowed(n => onProgress(`Abonnements : ${n} lus…`), fMeta);
-  if (fol) { fol.list = followed; fol.meta = fMeta; }
+  if (fol) { fol.list = followed; fol.meta = fMeta; fol.liked = likedArtists; fol.likedCapped = liked.length >= DELTA_LIKED_MAX; }
   const followedGap = followed
     .filter(a => !plArtists.has(a.id))
     .map(a => ({ ...a, liked: likedArtists.has(a.id) }))
@@ -67824,21 +67987,47 @@ function deltaErrMsg(e) {
 
 // État PARTAGÉ module-level (pattern _finance) : StatsCollapse démonte ses enfants à la
 // fermeture — sans ça, replier le collapse pendant un scan perdrait le résultat en cours.
-const _delta = { state:'idle', progress:'', err:'', data:null, cached:true, loaded:false, subs:new Set(), folBusy:false, folMsg:'', folSync:'', likMsg:'' };
+const _delta = { state:'idle', progress:'', err:'', data:null, cached:true, loaded:false, subs:new Set(), folBusy:false, folMsg:'', folSync:'', likMsg:'', likFill:'' };
 function deltaSet(patch) {
   Object.assign(_delta, patch);
   _delta.subs.forEach(f => { try { f(); } catch {} });
 }
 // `reloadArtists` (store) : rafraîchit « Artistes suivis » après `deltaFollowSync`, même si le
 // collapse Delta a été replié pendant l'analyse (le setter vit dans StoreProvider).
+// ❤ Case « Remplir Last son liké ? » de 🔀 Delta (préférence d'appareil, seul '1' coche).
+const DELTA_FILL_LIKED_LS = 'spotifyplus_delta_fill_liked';
+const deltaFillLikedOn = () => lsGet(DELTA_FILL_LIKED_LS) === '1';
+// Écrit `last_liked_at` (jour du like le plus récent) sur TOUTES les lignes d'artistes depuis
+// les likés lus par l'analyse : artiste absent ⇒ '' (aucun titre liké). ⚠ Likés plafonnés
+// (`DELTA_LIKED_MAX`) ⇒ un '' n'est pas une preuve : rien n'est effacé à '', seule une date
+// est écrite. Rend la ligne de compte-rendu.
+async function artistsApplyLastLiked(likedMap, capped, reloadArtists) {
+  if (!likedMap) return '⚠ Likés non lus : « Dernier son liké » n\'a pas été rempli.';
+  let dated = 0, none = 0;
+  try {
+    dbAll("SELECT spotify_id, last_liked_at FROM artists_scraped").forEach(r => {
+      const e = likedMap.get(r.spotify_id);
+      const v = e && e.last ? e.last.slice(0, 10) : '';
+      if (!v && capped) return;
+      if (v) dated++; else none++;
+      if ((r.last_liked_at ?? null) !== v) dbRun("UPDATE artists_scraped SET last_liked_at = ? WHERE spotify_id = ?", [v, r.spotify_id]);
+    });
+    await saveDB();
+  } catch { return '⚠ Base locale indisponible : « Dernier son liké » n\'a pas été rempli.'; }
+  try { reloadArtists && reloadArtists(); } catch {}
+  return `❤ Dernier son liké rempli : ${dated} artiste(s) avec un like` + (none ? `, ${none} sans aucun` : '')
+    + (capped ? ` · ⚠ plafond de ${DELTA_LIKED_MAX} likés atteint, les artistes sans like récent sont laissés tels quels` : '') + '.';
+}
+
 async function deltaRun(reloadArtists) {
   if (_delta.state === 'loading') return;
-  deltaSet({ state:'loading', progress:'Démarrage…', err:'', folSync:'' });
+  deltaSet({ state:'loading', progress:'Démarrage…', err:'', folSync:'', likFill:'' });
   try {
     const fol = {};
     const d = await deltaScan(p => deltaSet({ progress: p }), fol);
     const folSync = await deltaFollowSync(fol.list, fol.meta, reloadArtists);
-    deltaSet({ state:'ok', data:d, cached: deltaCacheSave(d), progress:'', folSync });
+    const likFill = deltaFillLikedOn() ? await artistsApplyLastLiked(fol.liked, fol.likedCapped, reloadArtists) : '';
+    deltaSet({ state:'ok', data:d, cached: deltaCacheSave(d), progress:'', folSync, likFill });
     smSnapSave(d);   // 🎵 Musique Spotify : son instantané ne change QU'ICI
   } catch (e) {
     deltaSet({ state:'err', err: deltaErrMsg(e), progress:'' });
@@ -68450,7 +68639,8 @@ function DeltaPanel() {
     return () => { _delta.subs.delete(force); };
   }, []);
 
-  const { state, progress, err, data, cached, showAll, folBusy, folMsg, folSync, likMsg } = _delta;
+  const { state, progress, err, data, cached, showAll, folBusy, folMsg, folSync, likMsg, likFill } = _delta;
+  const [fillLiked, setFillLiked] = React.useState(deltaFillLikedOn);
   const loading = state === 'loading';
   const cnt = n => <span style={{ color:C.dim, fontWeight:400 }}>· {n}</span>;
   // ⚠ CAUSE N°1 d'une liste de playlists incomplète : sans le scope playlist-read-private,
@@ -68556,6 +68746,14 @@ function DeltaPanel() {
           {data ? `Analyse du ${deltaWhen(data.at)}` : 'Aucune analyse — rien n\'est interrogé tant que tu ne cliques pas.'}
         </span>
       </div>
+      {/* ❤ Case lue par `deltaRun` : remplit `last_liked_at` (🧹 Tri des Following → ❤ Dernier son liké). */}
+      <label style={{ display:'flex', alignItems:'center', gap:7, fontSize:11, color: fillLiked ? '#e05050' : C.muted, cursor:'pointer', userSelect:'none' }}
+        title="À la prochaine analyse, note pour chaque artiste la date de ton dernier titre liké (Artistes suivis → 🧹 Tri des Following)">
+        <input type="checkbox" checked={fillLiked} style={{ accentColor:'#e05050', cursor:'pointer' }}
+          onChange={e => { const v = e.target.checked; setFillLiked(v); lsSet(DELTA_FILL_LIKED_LS, v ? '1' : '0'); }} />
+        ❤ Remplir Last son liké ?
+      </label>
+      {likFill && <div style={{ fontSize:10, color: likFill[0] === '⚠' ? '#f5a623' : C.dim, fontFamily:'DM Mono,monospace', lineHeight:1.5 }}>{likFill}</div>}
       {/* 🎤 Hors analyse : la liste de TOUS les abonnements, sans lancer Delta (`deltaFollowedExport`). */}
       <div style={{ display:'flex', alignItems:'center', gap:10, flexWrap:'wrap' }}>
         <button onClick={() => deltaFollowedExport(reloadArtists)} disabled={folBusy}
