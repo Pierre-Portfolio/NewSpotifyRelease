@@ -277,13 +277,15 @@ const REDIRECT_URI = 'https://pierre-portfolio.github.io/NewSpotifyRelease/';
 // par défaut → Delta Playlist ne voyait aucune playlist perso (seulement les suivies/publiques),
 // SANS aucune erreur : l'API répond 200 avec une liste incomplète. Token émis avant cet ajout →
 // même symptôme tant que l'utilisateur ne s'est pas déconnecté/reconnecté (bandeau dédié).
-const SCOPES       = 'user-follow-read user-follow-modify user-read-private user-read-currently-playing user-read-playback-state user-modify-playback-state user-library-read user-library-modify playlist-read-private playlist-read-collaborative';
+// ⚠ playlist-modify-public / playlist-modify-private (13.21.275) : ajout en playlist par 📥
+// Import CSV. Jeton émis avant ⇒ absents, seule une reconnexion les accorde.
+const SCOPES       = 'user-follow-read user-follow-modify user-read-private user-read-currently-playing user-read-playback-state user-modify-playback-state user-library-read user-library-modify playlist-read-private playlist-read-collaborative playlist-modify-public playlist-modify-private';
 const ESTIMATED_TOTAL = 1400;
 // Version de l'app : MAJ.MIN.U = nombre de commits du dépôt découpé en
 // major=floor(N/100), minor=floor(N/10)%10, patch=N%10 (ex. 243 → 2.4.3, 250 → 2.5.0).
 // À incrémenter manuellement à chaque commit (= git rev-list --count HEAD après le commit).
 // ⚠ Les commits automatiques de la GitHub Action (data/) gonflent aussi N — un par jour.
-const APP_VERSION = '13.21.274';
+const APP_VERSION = '13.21.275';
 
 // ════════════════════════════════════════════════
 // PKCE
@@ -2601,6 +2603,34 @@ async function apiDel(url, _retried = false) {
   if (!res.ok) return { error: 'http_' + res.status };
   return { ok: true };
 }
+// POST JSON (ajout à une playlist, 📥 import CSV). Même politique que `apiPut` : un refresh
+// puis un seul retry sur 401, 429 ⇒ fenêtre `_rlSet`, corps du 403 gardé. ⚠ Un statut non-ok
+// rend `{ error:'http_<n>', status }` : l'appelant teste `status` pour essayer un autre endpoint.
+async function apiPost(url, body, _retried = false) {
+  const blocked = _rlCheck();
+  if (blocked) return blocked;
+  const token = await getToken();
+  const res   = await fetch(url, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify(body || {}),
+  });
+  if (res.status === 401 && !_retried) {
+    const ok = await refreshToken();
+    if (ok) return apiPost(url, body, true);
+  }
+  if (res.status === 429) { _rlSet(_parseRetryAfterMs(res.headers.get('Retry-After'), 30000)); return { error:'rate_limited', rate_limited: true, blockedUntil: _rlUntil }; }
+  if (res.status === 403) {
+    const b = await res.json().catch(() => null);
+    const e = b && typeof b.error === 'object' ? b.error : null;
+    return { error:'forbidden', status:403, message: (e?.message || (typeof b?.error === 'string' ? b.error : '') || '').trim(), reason: e?.reason || '' };
+  }
+  if (res.ok) {
+    const d = await res.json().catch(() => null);
+    return Object.assign({}, d && typeof d === 'object' ? d : {}, { ok: true });
+  }
+  return { error: 'http_' + res.status, status: res.status };
+}
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 // ── Fetch borné dans le temps (piège 28) ──────────────────────────────────────
 // Remplace les huit paires AbortController + setTimeout qui étaient réécrites à la main.
@@ -3747,7 +3777,8 @@ function StoreProvider({ children }) {
   // startSync et le checkpoint lisent l'état réel, pas celui du dernier render.
   const [syncState, setSyncState] = React.useState('idle');
   const syncStateRef              = React.useRef('idle');
-  const setSync = (st) => { syncStateRef.current = st; setSyncState(st); };
+  // `_syncLive` : copie module-level lue par l'import CSV (📥), qui attend la fin d'un scraping.
+  const setSync = (st) => { syncStateRef.current = st; _syncLive = st; setSyncState(st); };
   const scraping  = syncState !== 'idle';
   const paused    = syncState === 'paused';
   const rlWaiting = syncState === 'rl_waiting';
@@ -32878,6 +32909,13 @@ const APROPOS_COLORS = { general:'#b06cf5', modules:'#8a7bf5', auth:'#5a9bff', a
 // ⚠ À TENIR À JOUR À CHAQUE COMMIT qui bumpe APP_VERSION : ajouter l'entrée en tête (même
 // `v` que APP_VERSION) et retirer la 6e. Texte pour l'utilisateur, pas le détail technique.
 const RELEASE_NOTES = [
+  { v:'13.21.275', date:'2026-12-04', title:'📥 Musique : importer un CSV dans Spotify', items:[
+    'Dans 🎵 Musique Spotify → 📥 Importer un CSV : choisis un fichier « dossier ; artiste ; titre ; durée », associe chaque dossier à une de tes playlists, puis ▶ Lancer.',
+    'Chaque titre est cherché sur Spotify un par un. Si la correspondance est sûre (7/10 ou plus), il est liké et ajouté à la playlist, sauf s’il y est déjà.',
+    'Une requête toutes les 2 s pour ne pas prendre de 429 ; ⏸ Arrêter et ▶ Reprendre repartent où tu en étais.',
+    '⬇ CSV résultat rend ton fichier avec une colonne ajout (OK/KO), un score de 1 à 10 et le titre Spotify retenu.',
+    'Ajouter en playlist demande une nouvelle permission : déconnecte-toi puis reconnecte-toi une fois.',
+  ] },
   { v:'13.21.274', date:'2026-12-04', title:'❤ Dernier son liké : masquer les jamais likés', items:[
     'Dans 🧹 Tri des Following → ❤ Dernier son liké, un bouton 🙈 masque les artistes dont tu n’as jamais liké aucun titre (👁 pour les réafficher).',
   ] },
@@ -32892,9 +32930,6 @@ const RELEASE_NOTES = [
   ] },
   { v:'13.21.271', date:'2026-12-02', title:'🎵 Lecteur horizontal : barre de progression', items:[
     'En mode horizontal, une barre de progression s’affiche sous les boutons : touche-la ou fais-la glisser pour avancer ou reculer dans le titre.',
-  ] },
-  { v:'13.21.270', date:'2026-12-02', title:'🎤 Artistes suivis : titre épuré', items:[
-    'Le collapse 🎤 Artistes suivis & Delta n’affiche plus de compteur à côté de son titre.',
   ] },
 ];
 
@@ -69580,6 +69615,454 @@ function SpotifyMusicPanel() {
 }
 
 // ════════════════════════════════════════════════
+// 📥 IMPORT CSV → SPOTIFY (13.21.275, demande utilisateur) : un fichier `dossier;fichier;
+// artiste;titre;duree_s` (export de 💿 musique locale ou autre) → chaque ligne est cherchée sur
+// Spotify, UNE PAR UNE ; une correspondance sûre est likée et ajoutée à la playlist choisie
+// pour son dossier (si elle n'y est pas déjà). Fin : le MÊME CSV rendu avec `ajout` (OK/KO)
+// et `score` (1-10, fiabilité de la correspondance) + le titre Spotify retenu.
+// ⚠ ANTI-429 (un 429 = 24 h sans Spotify, `_rlSet`) : `CSVI_GAP_MS` entre CHAQUE requête, une
+// 2e recherche seulement si la 1re n'a rien de sûr, likes et ajouts écrits PAR LOTS
+// (`CSVI_FLUSH`), attente tant qu'un scraping tourne (`_syncLive`), arrêt net au 1er 429.
+// ⚠ Boucle MODULE-LEVEL (`_csvi`) : replier le collapse ne l'arrête pas (piège 5). État
+// complet (lignes, résultats, écritures en attente) dans la base de 🎵 Musique Spotify, clé
+// `CSVI_KEY` du store `snap` (pas de nouvelle version de base, piège 20), réécrit à chaque
+// ligne ⇒ écran éteint / onglet fermé / 429 : ▶ Reprendre repart de la ligne suivante et
+// écrit d'abord ce qui était en attente. Hors sauvegarde.
+// ⚠ Doublons : playlist RELUE à chaque lancement ; « déjà dedans » = même URI OU même titre
+// nettoyé + même 1er artiste (`csviKey`, autre édition du même titre). Like : `libraryContains`
+// avant, seuls les non-likés sont envoyés.
+// ⚠ Score (`csviScore`) : titre nettoyé (feat., durée « (03m12s) », Original Mix / Radio Edit /
+// Remaster retirés) 55 %, artiste 25 %, durée 20 % ; plafonds : version différente (remix vs
+// original) ≤ 4, titre peu ressemblant ≤ 6, artiste absent ≤ 3, ligne sans artiste ≤ 6 sauf
+// titre identique ET durée à 3 s près. Ajout seulement à `CSVI_OK` et plus.
+// ════════════════════════════════════════════════
+const CSVI_KEY    = 'csvimp';
+const CSVI_GAP_MS = 2000;   // entre deux requêtes Spotify : ~30/min, bien sous la fenêtre glissante
+const CSVI_FLUSH  = 30;     // titres trouvés avant d'écrire likes + ajouts
+const CSVI_OK     = 7;      // score minimal pour liker / ajouter
+const CSVI_MAX    = 5000;   // lignes lues au plus
+const CSVI_VER    = new Set(['remix','rmx','edit','mix','bootleg','vip','flip','rework','remake','acoustic','acoustique','live','instrumental','acapella','cover','slowed','sped','reverb','nightcore','karaoke','mashup','version','dub','remode']);
+const CSVI_NOISE  = ['original mix','radio edit','radio mix','radio version','extended mix','extended version','album version','single version','explicit','bonus track','official audio','official video','clip officiel'];
+let _syncLive = 'idle';   // copie de `syncState` (posée par `setSync`)
+
+const csviNorm = s => String(s == null ? '' : s).normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase()
+  .replace(/\$/g, 's').replace(/&/g, ' and ').replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
+// Titre comparable : sans feat., sans durée collée au nom de fichier, sans mentions neutres.
+function csviTitle(raw) {
+  const s = String(raw || '')
+    .replace(/[([]\s*\d+\s*m\s*\d+\s*s?\s*[)\]]/gi, ' ')
+    .replace(/[([]\s*(feat|ft|featuring|with|avec)\b[^)\]]*[)\]]/gi, ' ')
+    .replace(/(^|[\s,])(feat|ft|featuring)\b\.?[^()[\]\-–]*/gi, ' ');
+  const n = csviNorm(s);
+  let m = ' ' + n + ' ';
+  m = m.replace(/ (\d{4} )?(remaster|remastered|remasterise)( \d{4})?(?= )/g, ' ');
+  for (const p of CSVI_NOISE) m = m.split(' ' + p + ' ').join(' ');
+  return m.replace(/\s+/g, ' ').trim() || n;
+}
+const csviArtists = a => String(a || '')
+  .split(/\s*(?:,|&|\/|;|\+|\bfeat\b\.?|\bft\b\.?|\bfeaturing\b|\bvs\b\.?|\bx\b)\s*/i).map(csviNorm).filter(Boolean);
+const csviKey = t => csviTitle(t && t.name) + '|' + csviNorm(t && t.artists && t.artists[0] && t.artists[0].name);
+// → { score (1-10), raw } : `raw` départage deux candidats de même note.
+function csviScore(row, t) {
+  const A = csviTitle(row.t), B = csviTitle(t.name);
+  const ta = A.split(' '), tb = B.split(' ');
+  let tSim = 1;
+  if (A !== B) {
+    const sa = new Set(ta), sb = new Set(tb);
+    let inter = 0;
+    sa.forEach(w => { if (sb.has(w)) inter++; });
+    tSim = inter / ((sa.size + sb.size - inter) || 1);
+  }
+  const verA = ta.some(w => CSVI_VER.has(w)), verB = tb.some(w => CSVI_VER.has(w));
+  const sp = (t.artists || []).map(x => csviNorm(x && x.name)).filter(Boolean);
+  const csvA = csviArtists(row.a), first = csvA[0] || '';
+  const hay = ' ' + csviNorm(row.a + ' ' + row.t) + ' ';
+  let aSim = 0.5;
+  if (first) {
+    const firstHit = sp.some(n => n === first || (' ' + n + ' ').includes(' ' + first + ' ') || (' ' + first + ' ').includes(' ' + n + ' '));
+    aSim = firstHit ? 1 : sp.some(n => hay.includes(' ' + n + ' ')) ? 0.7 : 0;
+  }
+  const dd = row.s > 0 && t.duration_ms ? Math.abs(t.duration_ms / 1000 - row.s) : null;
+  const dSim = dd == null ? 0.7 : dd <= 3 ? 1 : dd <= 10 ? 0.8 : dd <= 30 ? 0.5 : dd <= 60 ? 0.25 : 0;
+  const raw = 10 * (0.55 * tSim + 0.25 * aSim + 0.2 * dSim);
+  let score = Math.max(1, Math.min(10, Math.round(raw)));
+  if (verA !== verB) score = Math.min(score, 4);
+  if (tSim < 0.75) score = Math.min(score, 6);
+  if (first && aSim === 0) score = Math.min(score, 3);
+  if (!first && !(tSim === 1 && dd != null && dd <= 3)) score = Math.min(score, 6);
+  return { score, raw };
+}
+
+// CSV → { sep, head, rows:[{ d, a, t, s, f }] } ; `f` = champs d'origine, rendus tels quels.
+function csviParse(text) {
+  text = String(text || '').replace(/^﻿/, '');
+  const first = text.split(/\r?\n/, 1)[0] || '';
+  const cnt = ch => first.split(ch).length - 1;
+  const sep = [';', '\t', ','].reduce((b, c) => cnt(c) > cnt(b) ? c : b, ';');
+  const lines = [];
+  let row = [], f = '', q = false;
+  const end = () => { row.push(f); f = ''; if (row.some(x => x !== '')) lines.push(row); row = []; };
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i];
+    if (q) { if (c === '"') { if (text[i + 1] === '"') { f += '"'; i++; } else q = false; } else f += c; }
+    else if (c === '"' && f === '') q = true;
+    else if (c === sep) { row.push(f); f = ''; }
+    else if (c === '\n' || c === '\r') { if (c === '\r' && text[i + 1] === '\n') i++; end(); }
+    else f += c;
+  }
+  if (f !== '' || row.length) end();
+  if (lines.length < 2) throw new Error('fichier vide ou sans ligne de données');
+  const head = lines[0];
+  const hn = head.map(csviNorm);
+  const col = re => hn.findIndex(h => re.test(h));
+  const iD = col(/^(dossier|playlist|folder|genre)/), iA = col(/^(artiste?s?|artists?)\b/);
+  const iT = col(/^(titre|title|track|morceau)\b/), iS = col(/^(duree|duration|dur)/), iF = col(/^(fichier|file|nom)/);
+  if (iT < 0 && iF < 0) throw new Error('aucune colonne « titre » ni « fichier » dans l’en-tête');
+  const rows = [];
+  for (const L of lines.slice(1, CSVI_MAX + 1)) {
+    let a = iA >= 0 ? (L[iA] || '').trim() : '', t = iT >= 0 ? (L[iT] || '').trim() : '';
+    if ((!a || !t) && iF >= 0) { const g = lmFromName(L[iF]); if (!t) t = g.title; if (!a && t === g.title) a = g.artist; }
+    const sec = iS >= 0 ? parseFloat(String(L[iS] || '').replace(',', '.')) : NaN;
+    rows.push({ d: iD >= 0 ? (L[iD] || '').trim() : '', a, t, s: Number.isFinite(sec) ? sec : 0, f: L });
+  }
+  return { sep, head, rows };
+}
+
+// ── État partagé (piège 5) ───────────────────────────────────────────────────
+const _csvi = { st:null, loaded:false, running:false, stop:false, phase:'', msg:'', subs:new Set() };
+function csviPub(patch) {
+  Object.assign(_csvi, patch || {});
+  _csvi.subs.forEach(f => { try { f(); } catch {} });
+}
+async function csviSave(st) {
+  const db = await smOpen();
+  await new Promise((res, rej) => {
+    const tx = db.transaction('snap', 'readwrite');
+    if (st) tx.objectStore('snap').put(st, CSVI_KEY); else tx.objectStore('snap').delete(CSVI_KEY);
+    tx.oncomplete = () => res();
+    tx.onerror = tx.onabort = () => rej(tx.error);
+  });
+}
+async function csviLoad() {
+  if (_csvi.loaded) return;
+  _csvi.loaded = true;
+  let st = null;
+  try { const db = await smOpen(); st = await _lmReq(db.transaction('snap', 'readonly').objectStore('snap').get(CSVI_KEY)); } catch {}
+  if (!_csvi.st && st && Array.isArray(st.rows)) csviPub({ st });
+  else csviPub({});
+}
+function useCsvi() {
+  const [, force] = React.useReducer(x => x + 1, 0);
+  React.useEffect(() => { _csvi.subs.add(force); csviLoad(); return () => { _csvi.subs.delete(force); }; }, []);
+  return _csvi;
+}
+const csviPlName = (st, pid) => ((st.pls || []).find(p => p.id === pid) || {}).name || pid;
+const csviPendN  = st => st.pendLike.length + Object.values(st.pendPl).reduce((n, l) => n + l.length, 0);
+
+// Fichier choisi → lignes + playlists du compte (pour le choix dossier → playlist).
+async function csviLoadFile(file, userId) {
+  if (_csvi.running) return;
+  let parsed;
+  try { parsed = csviParse(await file.text()); }
+  catch (e) { csviPub({ msg: '⚠ CSV illisible : ' + ((e && e.message) || 'format inconnu') }); return; }
+  let pls = [], warn = '';
+  try {
+    pls = (await deltaFetchPlaylists()).map(p => ({ id: p.id, name: p.name, mine: !userId || !p.ownerId || p.ownerId === userId }));
+  } catch (e) { warn = e && e.message === 'RATE_LIMIT' ? ' ⛔ Spotify est en pause 429 : playlists non lues.' : ' ⚠ Playlists Spotify non lues (hors ligne ?).'; }
+  const map = {};
+  for (const d of new Set(parsed.rows.map(r => r.d))) {
+    const hit = pls.find(p => p.mine && csviNorm(p.name) === csviNorm(d));
+    map[d] = hit ? hit.id : '';
+  }
+  const st = { v:1, name: file.name || 'musique.csv', sep: parsed.sep, head: parsed.head, rows: parsed.rows, pls, map,
+    i:0, res:[], pendLike:[], pendPl:{}, liked:0, added:0, at: Date.now(), doneAt:0 };
+  try { await csviSave(st); } catch {}
+  csviPub({ st, phase:'', msg: `${st.rows.length} ligne(s) lue(s).` + warn });
+}
+function csviSetMap(d, pid) {
+  const st = _csvi.st;
+  if (!st || _csvi.running) return;
+  st.map = Object.assign({}, st.map, { [d]: pid });
+  csviPub({});
+  csviSave(st).catch(() => {});
+}
+async function csviClear() {
+  if (_csvi.running) return;
+  try { await csviSave(null); } catch {}
+  csviPub({ st:null, phase:'', msg:'' });
+}
+
+// Contenu d'une playlist → { uris, keys } (null = illisible). /items puis /tracks (piège 23).
+async function csviPlRead(pid) {
+  let any = null;
+  for (const ep of ['items', 'tracks']) {
+    let url = `https://api.spotify.com/v1/playlists/${pid}/${ep}?limit=50&additional_types=track`, got = false;
+    const uris = new Set(), keys = new Set();
+    while (url) {
+      const d = deltaGuard(await apiGet(url));
+      await sleep(CSVI_GAP_MS);
+      if (!Array.isArray(d?.items)) break;
+      got = true;
+      for (const it of d.items) {
+        const t = deltaEntry(it);
+        if (!t || t.is_local || !t.uri) continue;
+        uris.add(t.uri); keys.add(csviKey(t));
+      }
+      url = d.next || null;
+    }
+    if (got && uris.size) return { uris, keys };
+    if (got && !any) any = { uris, keys };
+  }
+  return any;
+}
+async function csviPlAdd(pid, uris) {
+  let r = await apiPost(`https://api.spotify.com/v1/playlists/${pid}/items`, { uris });
+  await sleep(CSVI_GAP_MS);
+  if (r && (r.status === 404 || r.status === 405)) {
+    r = await apiPost(`https://api.spotify.com/v1/playlists/${pid}/tracks`, { uris });
+    await sleep(CSVI_GAP_MS);
+  }
+  return r;
+}
+function csviWriteCheck(r, what) {
+  if (r && !r.error && !r.rate_limited) return;
+  if (r && r.rate_limited) throw new Error('RATE_LIMIT');
+  if (r && r.error === 'forbidden') throw new Error(`Spotify refuse ${what} (403${r.message ? ' : ' + r.message : ''}). Déconnecte-toi puis reconnecte-toi pour accorder la permission.`);
+  throw new Error(`Spotify a refusé ${what} (${(r && r.error) || 'pas de réponse'})`);
+}
+// Écrit les likes puis les ajouts en attente, lot par lot, l'état sauvé après chaque lot.
+async function csviFlush(st) {
+  while (st.pendLike.length) {
+    const chunk = st.pendLike.slice(0, LIBRARY_URIS_MAX);
+    csviPub({ phase: `❤ Like de ${chunk.length} titre(s)…` });
+    const has = await libraryContains(chunk);
+    await sleep(CSVI_GAP_MS);
+    if (!has && _rlCheck()) throw new Error('RATE_LIMIT');
+    const todo = has ? chunk.filter((u, k) => !has[k]) : chunk;
+    if (todo.length) {
+      const r = await apiPut(`https://api.spotify.com/v1/me/library?uris=${_uriQS(todo)}`);
+      await sleep(CSVI_GAP_MS);
+      csviWriteCheck(r, 'le like');
+      st.liked += todo.length;
+    }
+    st.pendLike = st.pendLike.slice(chunk.length);
+    await csviSave(st);
+  }
+  for (const pid of Object.keys(st.pendPl)) {
+    while ((st.pendPl[pid] || []).length) {
+      const chunk = st.pendPl[pid].slice(0, 100);
+      csviPub({ phase: `➕ Ajout de ${chunk.length} titre(s) à « ${csviPlName(st, pid)} »…` });
+      csviWriteCheck(await csviPlAdd(pid, chunk), `l'ajout à « ${csviPlName(st, pid)} »`);
+      st.pendPl[pid] = st.pendPl[pid].slice(chunk.length);
+      st.added += chunk.length;
+      await csviSave(st);
+    }
+    delete st.pendPl[pid];
+  }
+  await csviSave(st);
+}
+// Meilleur candidat Spotify d'une ligne (null = aucun résultat).
+async function csviFind(row) {
+  const title = csviTitle(row.t), first = csviArtists(row.a)[0] || '';
+  if (!title) return null;
+  const qs = [`${title} ${first}`.trim()];
+  if (first) qs.push(`track:"${title}" artist:"${first}"`);
+  let best = null;
+  for (const q of qs) {
+    const d = deltaGuard(await apiGet(`https://api.spotify.com/v1/search?type=track&limit=10&market=from_token&q=${encodeURIComponent(q)}`));
+    await sleep(CSVI_GAP_MS);
+    for (const t of (d?.tracks?.items || [])) {
+      if (!t || !String(t.uri || '').startsWith('spotify:track:')) continue;
+      const sc = csviScore(row, t);
+      if (!best || sc.score > best.score || (sc.score === best.score && sc.raw > best.raw))
+        best = { score: sc.score, raw: sc.raw, uri: t.uri, key: csviKey(t),
+          name: `${(t.artists || []).map(x => x && x.name).filter(Boolean).join(', ')} – ${t.name || ''}` };
+    }
+    if (best && best.score >= CSVI_OK) break;
+  }
+  return best;
+}
+async function csviRun() {
+  const st = _csvi.st;
+  if (!st || _csvi.running) return;
+  if (_rlCheck()) { csviPub({ msg:'⛔ Spotify est en pause 429 (24 h) : l’import attend la fin de la pause.' }); return; }
+  const pids = [...new Set(Object.values(st.map).filter(Boolean))];
+  if (pids.length && (spotifyHasScope('playlist-modify-private') !== true || spotifyHasScope('playlist-modify-public') !== true)) {
+    csviPub({ msg:'🔑 Permission « modifier tes playlists » absente : déconnecte-toi puis reconnecte-toi (ou choisis « like seul » pour chaque dossier).' });
+    return;
+  }
+  csviPub({ running:true, stop:false, msg:'', phase:'Préparation…' });
+  let lock = null;
+  try { if (navigator.wakeLock) lock = await navigator.wakeLock.request('screen'); } catch {}
+  try {
+    const have = {};
+    for (const pid of pids) {
+      if (_csvi.stop) break;
+      csviPub({ phase: `📖 Lecture de « ${csviPlName(st, pid)} » (anti-doublon)…` });
+      const h = await csviPlRead(pid);
+      if (!h) throw new Error(`contenu de « ${csviPlName(st, pid)} » refusé par Spotify`);
+      (st.pendPl[pid] || []).forEach(u => h.uris.add(u));
+      have[pid] = h;
+    }
+    if (!_csvi.stop) await csviFlush(st);
+    while (!_csvi.stop && st.i < st.rows.length) {
+      while (_syncLive === 'running' && !_csvi.stop) {
+        csviPub({ phase:'⏸ Scraping en cours : l’import attend sa fin (un seul flux de requêtes).' });
+        await sleep(5000);
+      }
+      if (_csvi.stop) break;
+      const i = st.i, row = st.rows[i];
+      csviPub({ phase: `🔎 ${i + 1} / ${st.rows.length} · ${row.a ? row.a + ' – ' : ''}${row.t}` });
+      const best = await csviFind(row);
+      const pid = st.map[row.d] || '';
+      let r;
+      if (!best) r = { s:'miss' };
+      else if (best.score < CSVI_OK) r = { s:'low', sc: best.score, u: best.uri, n: best.name };
+      else {
+        r = { s: pid ? 'add' : 'like', sc: best.score, u: best.uri, n: best.name, pl: pid || '' };
+        if (!st.pendLike.includes(best.uri)) st.pendLike.push(best.uri);
+        const h = pid && have[pid];
+        if (h && (h.uris.has(best.uri) || h.keys.has(best.key))) r.s = 'in';
+        else if (h) { (st.pendPl[pid] = st.pendPl[pid] || []).push(best.uri); h.uris.add(best.uri); h.keys.add(best.key); }
+      }
+      st.res[i] = r;
+      st.i = i + 1;
+      await csviSave(st);
+      csviPub({});
+      if (csviPendN(st) >= CSVI_FLUSH) await csviFlush(st);
+    }
+    await csviFlush(st);
+    if (st.i >= st.rows.length) { st.doneAt = Date.now(); await csviSave(st); csviPub({ phase:'', msg:'✓ Terminé : ⬇ télécharge le CSV de résultat.' }); }
+    else csviPub({ phase:'', msg:'⏸ Arrêté : ▶ Reprendre repart de la ligne suivante.' });
+  } catch (e) {
+    try { await csviSave(st); } catch {}
+    csviPub({ phase:'', msg: e && e.message === 'RATE_LIMIT'
+      ? '⛔ Spotify a répondu 429 : import arrêté net. Il reprendra où il en est après la pause.'
+      : '⚠ ' + ((e && e.message) || 'erreur') + ' — ▶ Reprendre repart de la ligne suivante.' });
+  } finally {
+    try { lock && lock.release(); } catch {}
+    csviPub({ running:false, stop:false });
+  }
+}
+// Le CSV d'origine (mêmes colonnes, même séparateur) + ajout / score / titre Spotify / lien / détail.
+function csviExport(st) {
+  const q = v => { const s = String(v == null ? '' : v); return /["\r\n]/.test(s) || s.includes(st.sep) ? '"' + s.replace(/"/g, '""') + '"' : s; };
+  const pend = new Set(st.pendLike);
+  Object.values(st.pendPl).forEach(l => l.forEach(u => pend.add(u)));
+  const out = [[...st.head, 'ajout', 'score', 'spotify', 'spotify_lien', 'detail'].map(q).join(st.sep)];
+  st.rows.forEach((row, i) => {
+    const r = st.res[i];
+    const pl = r && r.pl ? csviPlName(st, r.pl) : '';
+    let ok = 'KO', det;
+    if (!r) det = 'pas encore traité';
+    else if (r.s === 'miss') det = 'introuvable sur Spotify';
+    else if (r.s === 'low') det = `correspondance trop incertaine (${r.sc}/10, il faut ${CSVI_OK}) : rien ajouté`;
+    else if (pend.has(r.u)) det = 'trouvé, pas encore écrit sur Spotify (▶ Reprendre)';
+    else { ok = 'OK'; det = r.s === 'in' ? `déjà dans « ${pl} » · liké` : r.s === 'add' ? `ajouté à « ${pl} » · liké` : 'liké (aucune playlist choisie pour ce dossier)'; }
+    const f = row.f.concat(Array(Math.max(0, st.head.length - row.f.length)).fill(''));
+    out.push([...f, ok, r ? (r.sc != null ? r.sc : 0) : '', (r && r.n) || '', r && r.u ? 'https://open.spotify.com/track/' + smTid(r.u) : '', det].map(q).join(st.sep));
+  });
+  const base = String(st.name || 'musique').replace(/\.[^.]+$/, '');
+  flip7Download(new Blob(['﻿' + out.join('\r\n')], { type:'text/csv;charset=utf-8' }), `${base}_resultat_${localDayStr()}.csv`);
+}
+
+function CsvImportPanel() {
+  const { user, logout } = useStoreCore();
+  const c = useCsvi();
+  const st = c.st;
+  const fileRef = React.useRef(null);
+  const [busy, setBusy] = React.useState(false);
+  const onFile = async e => {
+    const f = e.target.files && e.target.files[0];
+    e.target.value = '';
+    if (!f) return;
+    if (st && st.i > 0 && !st.doneAt && !confirm('Un import est en cours. Le remplacer par ce fichier ? (le résultat de l’ancien est perdu, télécharge-le avant)')) return;
+    setBusy(true);
+    try { await csviLoadFile(f, user && user.id); } finally { setBusy(false); }
+  };
+  const note = { fontSize:10, color:C.dim, fontFamily:'DM Mono,monospace', lineHeight:1.5 };
+  const btn = { background:`${SPMUSIC_COLOR}22`, border:`1px solid ${SPMUSIC_COLOR}66`, color:SPMUSIC_COLOR, borderRadius:8, padding:'6px 11px', fontSize:11, fontWeight:700, cursor:'pointer', fontFamily:'inherit' };
+  const ghost = { ...btn, background:'none', borderColor:C.border, color:C.muted };
+  const counts = React.useMemo(() => {
+    const k = { add:0, in:0, like:0, low:0, miss:0 };
+    if (st) for (const r of st.res) if (r && k[r.s] != null) k[r.s]++;
+    return k;
+  }, [st, st && st.i]);
+  const dossiers = React.useMemo(() => {
+    if (!st) return [];
+    const m = new Map();
+    for (const r of st.rows) m.set(r.d, (m.get(r.d) || 0) + 1);
+    return [...m.entries()];
+  }, [st]);
+  const mine = st ? (st.pls || []).filter(p => p.mine).sort((a, b) => a.name.localeCompare(b.name, 'fr', { sensitivity:'base' })) : [];
+  const needScope = st && Object.values(st.map).some(Boolean)
+    && (spotifyHasScope('playlist-modify-private') !== true || spotifyHasScope('playlist-modify-public') !== true);
+  const last = st ? st.res.slice(Math.max(0, st.i - 4), st.i).map((r, k) => ({ r, row: st.rows[Math.max(0, st.i - 4) + k] })).reverse() : [];
+  const ico = s => s === 'miss' ? '✕' : s === 'low' ? '?' : s === 'in' ? '=' : '✓';
+  return (
+    <div style={{ display:'flex', flexDirection:'column', gap:9 }}>
+      <div style={note}>
+        Un CSV « dossier ; artiste ; titre ; duree_s » : chaque titre est cherché sur Spotify un par un. Correspondance sûre ({CSVI_OK}/10 et plus) ⇒ liké et ajouté à la playlist de son dossier, s’il n’y est pas déjà.
+        Une requête toutes les {CSVI_GAP_MS / 1000} s pour ne jamais prendre de 429 (~{st ? Math.max(1, Math.round(st.rows.length * 1.3 * CSVI_GAP_MS / 60000)) : '?'} min) : garde l’onglet ouvert, ça reprend où ça s’est arrêté.
+      </div>
+      <div style={{ display:'flex', gap:6, flexWrap:'wrap', alignItems:'center' }}>
+        <button style={btn} disabled={busy || c.running || !user} onClick={() => fileRef.current && fileRef.current.click()}>📄 {st ? 'Autre CSV' : 'Choisir un CSV'}</button>
+        <input ref={fileRef} type="file" accept=".csv,.txt,text/csv" style={{ display:'none' }} onChange={onFile} />
+        {st && !c.running && st.i < st.rows.length && (
+          <button style={btn} disabled={busy || needScope} onClick={() => csviRun()}>▶ {st.i ? `Reprendre (${st.i} / ${st.rows.length})` : 'Lancer'}</button>
+        )}
+        {st && !c.running && st.i >= st.rows.length && csviPendN(st) > 0 && (
+          <button style={btn} onClick={() => csviRun()}>▶ Écrire les {csviPendN(st)} en attente</button>
+        )}
+        {c.running && <button style={{ ...btn, color:'#e05050', borderColor:'#e0505066', background:'#e0505018' }} disabled={c.stop} onClick={() => csviPub({ stop:true })}>{c.stop ? 'Arrêt…' : '⏸ Arrêter'}</button>}
+        {st && st.i > 0 && <button style={ghost} onClick={() => csviExport(st)}>⬇ CSV résultat</button>}
+        {st && !c.running && <button style={{ ...ghost, color:'#e05050' }} onClick={() => { if (confirm('Effacer cet import ? (rien n’est retiré de Spotify)')) csviClear(); }}>🗑</button>}
+      </div>
+      {!user && <div style={note}>Connecte Spotify pour importer.</div>}
+      {needScope && !c.running && (
+        <div style={{ ...note, color:'#f0b040' }}>
+          🔑 Ajouter en playlist demande une permission Spotify que ta session n’a pas encore. <button style={{ ...ghost, padding:'2px 8px', fontSize:10 }} onClick={() => logout && logout()}>Se déconnecter</button> puis reconnecte-toi, ou choisis « like seul » pour chaque dossier.
+        </div>
+      )}
+      {c.phase && <div style={{ fontSize:11, color:SPMUSIC_COLOR, fontFamily:'DM Mono,monospace', whiteSpace:'nowrap', overflow:'hidden', textOverflow:'ellipsis' }}>{c.phase}</div>}
+      {c.msg && <div style={note}>{c.msg}</div>}
+      {st && (
+        <>
+          <div style={{ height:6, background:C.border, borderRadius:99, overflow:'hidden' }}>
+            <div style={{ width: `${st.rows.length ? Math.round(100 * st.i / st.rows.length) : 0}%`, height:'100%', background:SPMUSIC_COLOR }} />
+          </div>
+          <div style={note}>
+            {st.name} · {st.i} / {st.rows.length} traité(s) · ✓ {counts.add} ajouté(s) · = {counts.in} déjà en playlist · ❤ {counts.like} like seul · ? {counts.low} incertain(s) · ✕ {counts.miss} introuvable(s)
+            {st.liked ? ` · ${st.liked} nouveau(x) like(s)` : ''}{csviPendN(st) ? ` · ${csviPendN(st)} écriture(s) en attente` : ''}
+          </div>
+          <div style={{ display:'flex', flexDirection:'column', gap:5 }}>
+            {dossiers.map(([d, n]) => (
+              <label key={d} style={{ display:'flex', alignItems:'center', gap:8, fontSize:11, color:C.text }}>
+                <span style={{ flex:'1 1 40%', minWidth:0, overflow:'hidden', textOverflow:'ellipsis', whiteSpace:'nowrap' }}>📁 {d || '(sans dossier)'} <span style={{ color:C.dim }}>· {n}</span></span>
+                <select value={st.map[d] || ''} disabled={c.running} onChange={e => csviSetMap(d, e.target.value)}
+                  style={{ flex:'1 1 55%', minWidth:0, background:C.bg, border:`1px solid ${C.border}`, borderRadius:6, color:C.text, fontSize:11, padding:'4px 6px', fontFamily:'inherit' }}>
+                  <option value="">❤ like seul (aucune playlist)</option>
+                  {mine.map(p => <option key={p.id} value={p.id}>{p.name}</option>)}
+                </select>
+              </label>
+            ))}
+          </div>
+          {last.length > 0 && (
+            <div style={{ display:'flex', flexDirection:'column', gap:2 }}>
+              {last.map(({ r, row }, k) => (
+                <div key={st.i - k} style={{ ...note, whiteSpace:'nowrap', overflow:'hidden', textOverflow:'ellipsis', color: r && (r.s === 'miss' || r.s === 'low') ? C.dim : C.text }}>
+                  {ico(r && r.s)} {r && r.sc ? `${r.sc}/10 ` : ''}{row.a ? row.a + ' – ' : ''}{row.t}{r && r.n ? ` → ${r.n}` : ''}
+                </div>
+              ))}
+            </div>
+          )}
+        </>
+      )}
+    </div>
+  );
+}
+
+// ════════════════════════════════════════════════
 // MUSIQUE — fusion des ex-sections Likés / Historique / Artistes en un seul onglet
 // (desktop `musique` + mobile `musique`, entre TV Time et To Do). Trois collapses
 // empilés (StatsCollapse) qui rendent les panneaux existants tels quels.
@@ -69630,7 +70113,13 @@ function MusiquePanel() {
         <HistoryPanel />
       </StatsCollapse>
       <StatsCollapse defaultOpen={false} color={SPMUSIC_COLOR} title={<span>🎵 MUSIQUE SPOTIFY{smu.snap ? <> {cnt(smN)}</> : null}</span>}>
-        <SpotifyMusicPanel />
+        <div style={{ display:'flex', flexDirection:'column', gap:10 }}>
+          {/* 📥 Import CSV : boucle module-level, replier ne l'arrête pas (voir `_csvi`). */}
+          <StatsCollapse defaultOpen={false} color={SPMUSIC_COLOR} title={<span>📥 IMPORTER UN CSV</span>}>
+            <CsvImportPanel />
+          </StatsCollapse>
+          <SpotifyMusicPanel />
+        </div>
       </StatsCollapse>
       </DeskCol>
       <DeskCol n={1}>
