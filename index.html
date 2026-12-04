@@ -283,7 +283,7 @@ const ESTIMATED_TOTAL = 1400;
 // major=floor(N/100), minor=floor(N/10)%10, patch=N%10 (ex. 243 → 2.4.3, 250 → 2.5.0).
 // À incrémenter manuellement à chaque commit (= git rev-list --count HEAD après le commit).
 // ⚠ Les commits automatiques de la GitHub Action (data/) gonflent aussi N — un par jour.
-const APP_VERSION = '13.21.273';
+const APP_VERSION = '13.21.274';
 
 // ════════════════════════════════════════════════
 // PKCE
@@ -32878,6 +32878,9 @@ const APROPOS_COLORS = { general:'#b06cf5', modules:'#8a7bf5', auth:'#5a9bff', a
 // ⚠ À TENIR À JOUR À CHAQUE COMMIT qui bumpe APP_VERSION : ajouter l'entrée en tête (même
 // `v` que APP_VERSION) et retirer la 6e. Texte pour l'utilisateur, pas le détail technique.
 const RELEASE_NOTES = [
+  { v:'13.21.274', date:'2026-12-04', title:'❤ Dernier son liké : masquer les jamais likés', items:[
+    'Dans 🧹 Tri des Following → ❤ Dernier son liké, un bouton 🙈 masque les artistes dont tu n’as jamais liké aucun titre (👁 pour les réafficher).',
+  ] },
   { v:'13.21.273', date:'2026-12-02', title:'🐢 Scraping : retour à deux modes', items:[
     'Le mode 🐌 Ultra lent est retiré : il reste 🐢 Lent et ⚡ Violent, tous deux limités à 100 sur 25 h glissantes.',
     'Un 429 bloque toujours le scraping jusqu’à la fin de ses 24 h, même si le compteur est repassé sous 100. Le panneau Scraping affiche maintenant ce compte à rebours.',
@@ -32892,11 +32895,6 @@ const RELEASE_NOTES = [
   ] },
   { v:'13.21.270', date:'2026-12-02', title:'🎤 Artistes suivis : titre épuré', items:[
     'Le collapse 🎤 Artistes suivis & Delta n’affiche plus de compteur à côté de son titre.',
-  ] },
-  { v:'13.21.269', date:'2026-12-02', title:'🕰 Dernier son : plus clair', items:[
-    'Dernier son dit combien d’artistes sont masqués parce qu’ils ont sorti un son récemment. Le choix « tout afficher » les liste tous avec leur date.',
-    'Un artiste sans aucune sortie est noté « aucune sortie » dès son scan, au lieu de rester à vérifier.',
-    'Premier scan d’un artiste à très grosse discographie : ses derniers singles sont maintenant lus aussi.',
   ] },
 ];
 
@@ -67246,7 +67244,9 @@ function ArtistsPanel() {
 // État module-level (piège 5 : `StatsCollapse` démonte) ; `done` = désabonnés d'ici pendant la
 // session, gardés affichés (marqués, ↺ pour annuler) pour ne pas faire bouger la liste.
 // ════════════════════════════════════════════════
-const _tri = { busy:false, stop:false, msg:'', relYears:2, likYears:2, done:new Set(), subs:new Set() };
+// `likHideNever` : ❤ Dernier son liké masque les artistes jamais likés (`last_liked_at === ''`),
+// préférence de session comme `likYears`.
+const _tri = { busy:false, stop:false, msg:'', relYears:2, likYears:2, likHideNever:false, done:new Set(), subs:new Set() };
 function triSet(patch) { Object.assign(_tri, patch); _tri.subs.forEach(f => f()); }
 const TRI_YEARS      = [1, 2, 3, 4, 5, 7, 10, 0];   // 0 = tout afficher (tous les artistes à date connue)
 const TRI_LOOKUP_MAX = 50;    // artistes cherchés par clic (2 requêtes au plus chacun)
@@ -67411,7 +67411,7 @@ function TriYears({ value, onChange, lead }) {
 function ArtistsTriPanel({ artists, onUnfollow, canFollow, offline, reloadArtists }) {
   const [, force] = React.useReducer(x => x + 1, 0);
   React.useEffect(() => { _tri.subs.add(force); return () => { _tri.subs.delete(force); }; }, []);
-  const { busy, msg, relYears, likYears } = _tri;
+  const { busy, msg, relYears, likYears, likHideNever } = _tri;
   const doneN = _tri.done.size;
   const local = React.useMemo(() => { try { return triLocalReleases(); } catch { return new Map(); } }, [artists]);
   // Suivis + ceux désabonnés d'ici pendant la session (marqués sur place).
@@ -67438,14 +67438,15 @@ function ArtistsTriPanel({ artists, onUnfollow, canFollow, offline, reloadArtist
 
   const likCut = triCutoff(likYears);
   const lik = React.useMemo(() => {
-    const old = []; let unknown = 0;
+    const old = []; let unknown = 0, never = 0;
     for (const a of pool) {
       if (a.lastLikedAt == null) { unknown++; continue; }
+      if (a.lastLikedAt === '') { never++; if (likHideNever) continue; }
       if (a.lastLikedAt === '' || a.lastLikedAt < likCut)
         old.push({ a, d: a.lastLikedAt, when: a.lastLikedAt ? 'dernier like : ' + triFmt(a.lastLikedAt, '') : 'aucun titre liké' });
     }
-    return { old: old.sort(byOld), unknown };
-  }, [pool, likCut]);
+    return { old: old.sort(byOld), unknown, never };
+  }, [pool, likCut, likHideNever]);
   const likFilled = lik.unknown < pool.length;
   // 🔢 Nbr de musiques likées : croissant, puis A→Z (rempli à chaque 🔀 Delta).
   const cntRows = React.useMemo(() => pool.filter(a => a.likedCount != null)
@@ -67489,6 +67490,16 @@ function ArtistsTriPanel({ artists, onUnfollow, canFollow, offline, reloadArtist
           ) : (
             <>
               <TriYears value={likYears} onChange={n => triSet({ likYears: n })} lead="Aucun titre liké depuis plus de" />
+              {lik.never > 0 && (
+                <div style={{ display:'flex', alignItems:'center', gap:8, flexWrap:'wrap' }}>
+                  <button onClick={() => triSet({ likHideNever: !likHideNever })}
+                    title={likHideNever ? 'Réaffiche les artistes dont aucun titre n’est liké' : 'Masque les artistes dont aucun titre n’est liké'}
+                    style={{ background: likHideNever ? '#e0505018' : 'none', border:`1px solid ${likHideNever ? '#e0505055' : C.border}`, color: likHideNever ? '#e05050' : C.muted,
+                      borderRadius:8, padding:'6px 11px', fontSize:10.5, fontWeight:700, cursor:'pointer', fontFamily:'inherit' }}>
+                    {likHideNever ? `👁 Afficher les ${lik.never} jamais liké(s)` : `🙈 Masquer les ${lik.never} jamais liké(s)`}
+                  </button>
+                </div>
+              )}
               {lik.unknown > 0 && <div style={note}>{lik.unknown} artiste(s) sans info (suivis après le dernier remplissage) : relance 🔀 Delta case cochée.</div>}
               <TriList rows={lik.old} empty={likYears ? `Aucun artiste suivi sans like depuis ${likYears} an${likYears > 1 ? 's' : ''}.` : 'Aucun artiste suivi à date connue.'} {...rowProps} />
             </>
