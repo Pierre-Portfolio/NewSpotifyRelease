@@ -30,6 +30,7 @@
   - **🔀 Delta** : ▶ Analyser, artistes suivis sans titre rangé (⊘ pour te désabonner), artistes présents chez toi mais non suivis (➕).
   - **📦 Playlists, IA & exports** : likes absents de tes playlists (Delta Playlist), 🤖 10 artistes + 10 titres suggérés par l'IA. **🎤 Télécharger mes artistes suivis** : la liste complète en .txt, sans lancer l'analyse (base locale si Spotify ne répond pas). **❤ Télécharger mes titres likés** : tous tes likes en .txt (artiste, titre, durée, lien), gardés à chaque analyse Delta et téléchargeables à tout moment, même hors ligne. L'un comme l'autre reporte dans 🎤 Artistes suivis les (dés)abonnements faits dans Spotify.
   - Autres collapses du Tri : artistes sans sortie depuis N ans (🔎 cherche sur Spotify les dates manquantes) et sans titre liké depuis N ans (coche « ❤ Remplir Last son liké ? » dans Delta avant l'analyse), et nombre de titres likés par artiste, du moins liké au plus liké (mis à jour à chaque Delta). Rien n'est automatique : ⊘ te désabonne, ↺ annule. Les artistes sans nom (compte supprimé) sont retirés.
+- **🧹 Ménage unique (13.21.275)** : au premier lancement, les titres en attente en version Sped Up, Super/Ultra Sped Up, Slowed, Super/Ultra Slowed, Slowed + Reverb, Sped Up + Reverb, Reverb ou Nightcore sont retirés, une seule fois par appareil ; un nouveau scan ne les remet pas.
 - Se désabonner d'un artiste (⊘ dans 🎤 Artistes suivis ou dans Delta) ne l'efface jamais : il reste marqué **⊘ Désabonné** et, si tu te réabonnes, repart de sa dernière date.
 
 ---

@@ -60,6 +60,8 @@ SCOPES = 'user-follow-read user-follow-modify user-read-private user-read-curren
 
 ## Base locale
 
+- **⚠ À SUPPRIMER AU PROCHAIN COMMIT** (demande utilisateur) : le ménage unique Sped Up / Slowed / Reverb / Nightcore de `bootLocal` (`MUSIC_SPED_PURGE_LS`), sa ligne « 🧹 Ménage unique » du `README.md` et cette ligne-ci.
+
 ```sql
 tracks (id PK, spotify_uri UNIQUE, artist_name, title, release_title, release_type,
         release_date, cover_url, duration_ms, listened DEFAULT 0, liked DEFAULT 0,
