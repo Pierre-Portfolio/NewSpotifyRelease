@@ -283,7 +283,7 @@ const ESTIMATED_TOTAL = 1400;
 // major=floor(N/100), minor=floor(N/10)%10, patch=N%10 (ex. 243 → 2.4.3, 250 → 2.5.0).
 // À incrémenter manuellement à chaque commit (= git rev-list --count HEAD après le commit).
 // ⚠ Les commits automatiques de la GitHub Action (data/) gonflent aussi N — un par jour.
-const APP_VERSION = '13.21.276';
+const APP_VERSION = '13.21.277';
 
 // ════════════════════════════════════════════════
 // PKCE
@@ -370,6 +370,7 @@ async function exchangeCode(code) {
   try {
     const res = await fetch('https://accounts.spotify.com/api/token', {
       method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body,
+      signal: fetchSig(REFRESH_TIMEOUT_MS),
     });
     data = await res.json().catch(() => ({}));
     if (!data.access_token && !data.error) data.error = 'http_' + res.status;
@@ -406,11 +407,25 @@ let _refreshPromise = null;
 // tick du poll, toutes les 5 s, tant que le réseau ne revenait pas.
 let _refreshFailedAt = 0;
 const REFRESH_RETRY_MS = 30000;
+// ⚠ Le mutex ci-dessus ne vaut que pour CET onglet. Deux onglets (PWA + onglet Chrome) qui
+// renouvelaient en même temps présentaient le même jeton à usage unique : le second recevait
+// `invalid_grant`, et son `logoutClear()` effaçait le jeton TOUT NEUF que l'autre venait
+// d'écrire ⇒ les deux déconnectés. D'où un verrou PARTAGÉ par l'origine (Web Locks), et, une
+// fois le verrou obtenu, une relecture : si `spotify_refresh` a changé pendant l'attente, un
+// autre onglet a déjà renouvelé — rien à refaire. Sans Web Locks : comportement d'avant.
+const REFRESH_LOCK = 'spotifyplus_spotify_refresh';
+const REFRESH_TIMEOUT_MS = 15000;   // une requête pendue garderait le verrou, et tous les appels l'attendraient
+function _withRefreshLock(fn) {
+  try { if (navigator.locks && typeof navigator.locks.request === 'function') return navigator.locks.request(REFRESH_LOCK, fn); } catch {}
+  return fn();
+}
 function refreshToken() {
   if (_refreshPromise) return _refreshPromise;
   if (Date.now() - _refreshFailedAt < REFRESH_RETRY_MS) return Promise.resolve(false);
-  _refreshPromise = (async () => {
+  const seen = lsGet('spotify_refresh') || null;   // jeton connu AVANT d'attendre le verrou
+  _refreshPromise = _withRefreshLock(async () => {
     const refresh = lsGet('spotify_refresh') || null;
+    if (seen && refresh && refresh !== seen) return true;   // un autre onglet vient de renouveler
     if (!refresh) {
       // Session héritée : un access token existe mais AUCUN refresh token (compte connecté
       // avant la rotation PKCE). Le token va expirer sans pouvoir être renouvelé → sans ça,
@@ -426,6 +441,7 @@ function refreshToken() {
     const body = new URLSearchParams({ client_id: CLIENT_ID, grant_type: 'refresh_token', refresh_token: refresh });
     const res  = await fetch('https://accounts.spotify.com/api/token', {
       method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body,
+      signal: fetchSig(REFRESH_TIMEOUT_MS),
     });
     const data = await res.json();
     if (data.access_token) {
@@ -444,13 +460,16 @@ function refreshToken() {
       return true;
     }
     if (data.error === 'invalid_grant') {
+      // Jeton remplacé entre-temps (navigateur sans Web Locks) : c'est l'autre onglet qui a
+      // renouvelé, la session est saine — surtout ne rien effacer.
+      if ((lsGet('spotify_refresh') || null) !== refresh) return true;
       // Refresh token définitivement mort : sans ça, le poll player enverrait des 401 toutes les 5s pour toujours
       authErrSet('Session Spotify expirée (' + (data.error_description || 'jeton de renouvellement refusé') + '). Reconnecte-toi.');
       logoutClear();
       window.location.reload();
     }
     return false;
-  })().then(ok => { _refreshFailedAt = ok ? 0 : Date.now(); return ok; },
+  }).then(ok => { _refreshFailedAt = ok ? 0 : Date.now(); return ok; },
             () => { _refreshFailedAt = Date.now(); return false; });
   _refreshPromise.finally(() => { _refreshPromise = null; });
   return _refreshPromise;
@@ -512,6 +531,21 @@ function lsSet(key, value) {
   }
 }
 
+// Liste d'OBJETS lue en localStorage : tout ce qui n'est pas un objet est écarté (`null`,
+// nombre, chaîne, tableau imbriqué). Une sauvegarde trafiquée ou d'un ancien format pouvait
+// glisser un `null` dans une liste, et le premier `x.time` / `x.id` du rendu levait : sans
+// ce tri, c'était tout le module qui tombait.
+function lsObjList(key) {
+  let a = null;
+  try { a = JSON.parse(localStorage.getItem(key)); } catch { return []; }
+  return Array.isArray(a) ? a.filter(x => x && typeof x === 'object' && !Array.isArray(x)) : [];
+}
+
+// Délai des appels COURTS aux clouds (jetons OAuth, recherche, création de dossier, suppression).
+// ⚠ Jamais sur un transfert de sauvegarde ou de photo (piège 28) : un gros fichier sur un
+// réseau lent dépasserait n'importe quel plafond raisonnable.
+const CLOUD_META_MS = 20000;
+
 // ════════════════════════════════════════════════
 // DROPBOX — sauvegarde optionnelle multi-appareils (OAuth 2.0 PKCE, offline access)
 // ⚠ CONFIG REQUISE : créer une app sur https://www.dropbox.com/developers/apps
@@ -569,6 +603,7 @@ async function dropboxExchange(code) {
   });
   const res = await fetch('https://api.dropboxapi.com/oauth2/token', {
     method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body,
+    signal: fetchSig(CLOUD_META_MS),
   });
   const d = await res.json();
   localStorage.removeItem('dropbox_pkce_verifier');
@@ -590,6 +625,7 @@ async function dropboxToken() {
     const body = new URLSearchParams({ grant_type: 'refresh_token', refresh_token: refresh, client_id: DROPBOX_APP_KEY });
     const res  = await fetch('https://api.dropboxapi.com/oauth2/token', {
       method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body,
+      signal: fetchSig(CLOUD_META_MS),
     });
     const d = await res.json();
     if (d.access_token) {
@@ -699,6 +735,7 @@ async function pcloudApi(path, params, init) {
   const tok = pcloudToken(); if (!tok) throw new Error('pCloud non connecté');
   const qs  = new URLSearchParams(params || {});
   const res = await fetch(`https://${pcloudHost()}/${path}?${qs}`, {
+    ...(init && init.body ? {} : { signal: fetchSig(CLOUD_META_MS) }),   // un envoi (body) = transfert : sans délai
     ...(init || {}),
     headers: { Authorization: 'Bearer ' + tok, ...((init && init.headers) || {}) },
   });
@@ -1032,7 +1069,7 @@ async function gdriveFindBackupId(token) {
   if (cached) return cached;
   const q = encodeURIComponent(`name='${GDRIVE_BACKUP_NAME}' and trashed=false`);
   const res = await fetch(`https://www.googleapis.com/drive/v3/files?q=${q}&spaces=drive&fields=files(id)&pageSize=1`, {
-    headers: { Authorization: `Bearer ${token}` },
+    headers: { Authorization: `Bearer ${token}` }, signal: fetchSig(CLOUD_META_MS),
   });
   if (!res.ok) throw new Error('HTTP ' + res.status);
   const d  = await res.json();
@@ -1108,7 +1145,7 @@ async function gdriveEnsureFolder(token, name, parentId, path) {
   const esc = String(name).replace(/'/g, "\\'");
   const q = `mimeType='${GDRIVE_FOLDER_MIME}' and name='${esc}' and trashed=false` + (parentId ? ` and '${parentId}' in parents` : '');
   const res = await fetch(`https://www.googleapis.com/drive/v3/files?q=${encodeURIComponent(q)}&spaces=drive&fields=files(id)&pageSize=5&orderBy=createdTime`,
-    { headers: { Authorization: `Bearer ${token}` } });
+    { headers: { Authorization: `Bearer ${token}` }, signal: fetchSig(CLOUD_META_MS) });
   if (res.status === 401) { gdriveLogout(); throw new Error('Session Google expirée — reconnecte-toi'); }
   if (res.ok) {
     const d  = await res.json();
@@ -1118,6 +1155,7 @@ async function gdriveEnsureFolder(token, name, parentId, path) {
   const mk = parents => fetch('https://www.googleapis.com/drive/v3/files?fields=id', {
     method: 'POST', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
     body: JSON.stringify(parents ? { name, mimeType: GDRIVE_FOLDER_MIME, parents } : { name, mimeType: GDRIVE_FOLDER_MIME }),
+    signal: fetchSig(CLOUD_META_MS),
   });
   let cr = await mk(parentId ? [parentId] : null);
   if (!cr.ok && parentId) cr = await mk(null);   // parent inaccessible (drive.file) → racine
@@ -1140,7 +1178,7 @@ async function gdriveListFolder(token, folderId) {
   do {
     const url = `https://www.googleapis.com/drive/v3/files?q=${encodeURIComponent(q)}&spaces=drive`
       + `&fields=${encodeURIComponent('nextPageToken,files(id,name,modifiedTime)')}&pageSize=200${page ? '&pageToken=' + page : ''}`;
-    const res = await fetch(url, { headers: { Authorization: `Bearer ${token}` } });
+    const res = await fetch(url, { headers: { Authorization: `Bearer ${token}` }, signal: fetchSig(CLOUD_META_MS) });
     if (res.status === 401) { gdriveLogout(); throw new Error('Session Google expirée — reconnecte-toi'); }
     if (!res.ok) throw new Error('HTTP ' + res.status);
     const d = await res.json();
@@ -1161,7 +1199,7 @@ async function gdriveUploadMedia(token, { fileId, name, parentId, blob }) {
   }
   const meta = await fetch('https://www.googleapis.com/drive/v3/files?fields=id', {
     method: 'POST', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
-    body: JSON.stringify(parentId ? { name, parents: [parentId] } : { name }) });
+    body: JSON.stringify(parentId ? { name, parents: [parentId] } : { name }), signal: fetchSig(CLOUD_META_MS) });
   if (!meta.ok) throw new Error('HTTP ' + meta.status);
   const id = (await meta.json()).id;
   const up = await fetch(`https://www.googleapis.com/upload/drive/v3/files/${id}?uploadType=media&fields=id`, {
@@ -1170,7 +1208,7 @@ async function gdriveUploadMedia(token, { fileId, name, parentId, blob }) {
   return id;
 }
 async function gdriveDeleteFile(token, fileId) {
-  const r = await fetch(`https://www.googleapis.com/drive/v3/files/${fileId}`, { method: 'DELETE', headers: { Authorization: `Bearer ${token}` } });
+  const r = await fetch(`https://www.googleapis.com/drive/v3/files/${fileId}`, { method: 'DELETE', headers: { Authorization: `Bearer ${token}` }, signal: fetchSig(CLOUD_META_MS) });
   if (!r.ok && r.status !== 404) throw new Error('HTTP ' + r.status);
 }
 // ── 🖼️ CACHE LOCAL DES PHOTOS DRIVE (13.20.8, demande utilisateur) ───────────────
@@ -1638,8 +1676,6 @@ function actifsParseRows(rows) {
   months.sort((a, b) => b.t - a.t);
   return { months, totals: actifsYearTotals(months, sheetTotals), gains, pyr };
 }
-// Ancien point d'entrée (export CSV d'une feuille) — gardé pour un CSV collé à la main.
-const actifsParseCsv = text => actifsParseRows(actifsParseCsvRows(text));
 
 // ── Onglets annexes lus pour les graphiques de Mes Actifs (même classeur, même téléchargement) ──
 // Chaque lecteur est best effort : un onglet absent ou remanié rend `null` et le graphique
@@ -1925,7 +1961,7 @@ async function xlsxParse(buf) {
 async function actifsDriveQuery(token, q, fields) {
   const res = await fetch(
     `https://www.googleapis.com/drive/v3/files?q=${encodeURIComponent(q)}&fields=${encodeURIComponent(fields)}&pageSize=10&orderBy=${encodeURIComponent('modifiedTime desc')}`,
-    { headers: { Authorization: `Bearer ${token}` }, cache: 'no-store' });
+    { headers: { Authorization: `Bearer ${token}` }, cache: 'no-store', signal: fetchSig(CLOUD_META_MS) });
   if (res.status === 401) { gdriveLogout(); throw new Error('AUTH'); }
   if (res.status === 403) throw new Error('SCOPE');
   if (!res.ok) throw new Error('HTTP ' + res.status);
@@ -2495,11 +2531,16 @@ function _parseRetryAfterMs(raw, fallbackMs) {
 
 // `opts.signal` (facultatif) : AbortSignal transmis au fetch — le poll player s'en sert pour
 // borner chaque tick dans le temps.
+// ⚠ Délai par défaut sur TOUT appel Spotify (piège 28) : sans lui, une requête pendue (réseau
+// mobile qui ne répond plus sans couper) figeait le scraping en `running` pour la session.
+// Un appelant qui passe son propre `opts.signal` garde la main. L'abandon lève comme une
+// erreur réseau : les appelants le traitent déjà ainsi (`playErrKind` → 'network').
+const API_TIMEOUT_MS = 20000;
 async function apiGet(url, _retried = false, opts) {
   const blocked = _rlCheck();   // ⚠ `opts.player` n'exempte plus de la fenêtre 429 (voir `_rlSet`)
   if (blocked) return blocked;
   const token = await getToken();
-  const res   = await fetch(url, { headers: { Authorization: `Bearer ${token}` }, signal: opts && opts.signal });
+  const res   = await fetch(url, { headers: { Authorization: `Bearer ${token}` }, signal: (opts && opts.signal) || fetchSig(API_TIMEOUT_MS) });
   if (res.status === 401 && !_retried) {
     // Token expiré côté serveur — un refresh puis un seul retry (sinon le body d'erreur remonte au caller)
     const ok = await refreshToken();
@@ -2538,6 +2579,7 @@ async function _apiPut(url, body, _retried = false, opts) {
     method: 'PUT',
     headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
     body: body !== undefined ? JSON.stringify(body) : undefined,
+    signal: (opts && opts.signal) || fetchSig(API_TIMEOUT_MS),
   });
   if (res.status === 401 && !_retried) {
     // Même politique que apiGet : un refresh puis un seul retry (un like/play ne doit pas échouer en silence)
@@ -2574,7 +2616,7 @@ async function apiDel(url, _retried = false) {
   const blocked = _rlCheck();
   if (blocked) return blocked;
   const token = await getToken();
-  const res   = await fetch(url, { method:'DELETE', headers: { Authorization:`Bearer ${token}` } });
+  const res   = await fetch(url, { method:'DELETE', headers: { Authorization:`Bearer ${token}` }, signal: fetchSig(API_TIMEOUT_MS) });
   if (res.status === 401 && !_retried) {
     const ok = await refreshToken();
     if (ok) return apiDel(url, true);
@@ -2889,9 +2931,11 @@ async function idbSet(key, value) {
 }
 
 let _db = null;
+let _SQL = null;   // module sql.js gardé pour relire la base quand un autre onglet l'a réécrite
 
 async function initDB() {
   const SQL   = await initSqlJs({ locateFile: f => `./vendor/${f}` });
+  _SQL = SQL;
   const saved = await idbGet(IDB_KEY);
   if (saved) {
     _db = new SQL.Database(new Uint8Array(saved));
@@ -2988,28 +3032,77 @@ async function initDB() {
   // ignore l'index pour le tri.
   try { _db.run("CREATE INDEX IF NOT EXISTS idx_tracks_wait ON tracks(release_date, id) WHERE listened = 0"); } catch {}
   try { _db.run("CREATE INDEX IF NOT EXISTS idx_tracks_wait_artist ON tracks(artist_name COLLATE NOCASE, id) WHERE listened = 0"); } catch {}
+  dbChanInit();
   return _db;
 }
 
 // Sérialisation des sauvegardes : jamais deux exports/écritures IndexedDB en parallèle.
 // Pas de debounce temporel : chaque appel garantit une écriture incluant ses données
 // (la boucle do/while ré-exporte si un appel est arrivé pendant l'écriture en cours).
+// ⚠ `_savePromise` est remis à null DANS la boucle, au moment exact où elle sort. Il l'était
+// dans le `finally` de l'appelant, une tâche plus tard : un appel tombé entre les deux voyait
+// une promesse encore posée mais déjà résolue, se contentait de `_saveQueued = true` — que
+// plus personne ne lisait — et ses données attendaient la sauvegarde suivante.
 let _savePromise = null;
 let _saveQueued  = false;
-async function saveDB() {
-  if (!_db) return;
+function saveDB() {
+  if (!_db) return Promise.resolve();
   if (_savePromise) { _saveQueued = true; return _savePromise; }
   _savePromise = (async () => {
-    do {
-      _saveQueued = false;
-      const data = _db.export();
-      await idbSet(IDB_KEY, data.buffer);
-    } while (_saveQueued);
+    // `await null` d'abord : une levée SYNCHRONE (export d'une base fermée) passerait sinon
+    // par le `finally` AVANT que `_savePromise` soit posé, qui resterait alors bloqué à vie.
+    await null;
+    try {
+      do {
+        _saveQueued = false;
+        _dbDirty = false;
+        const data = _db.export();
+        await idbSet(IDB_KEY, data.buffer);
+      } while (_saveQueued);
+    } finally { _savePromise = null; }
+    try { if (_dbChan) _dbChan.postMessage({ t:'saved', from:DB_TAB_ID }); } catch {}
   })();
-  try { await _savePromise; } finally { _savePromise = null; }
+  return _savePromise;
+}
+
+// ── Base partagée entre onglets ──────────────────────────────────────────────
+// Chaque onglet tient TOUTE la base en mémoire et la réexporte en entier : avec deux onglets
+// (PWA + onglet Chrome), le dernier qui sauvegardait effaçait les écoutes de l'autre. Après
+// chaque sauvegarde, l'onglet le signale ; les autres relisent alors la base depuis
+// IndexedDB — seulement s'ils n'ont RIEN en attente : aucune écriture non sauvegardée
+// (`_dbDirty`, `_dbGen` inchangé pendant la lecture), aucune sauvegarde en cours, aucun
+// scraping (`_dbReloadBlock`, posé par le StoreProvider). Sinon on garde sa base : c'est le
+// comportement d'avant, le bandeau « déjà ouvert dans un autre onglet » reste le garde-fou.
+// Les abonnés (`dbOnReload`) rechargent ensuite feed, stats, historique et likés.
+const DB_TAB_ID = Math.random().toString(36).slice(2);
+let _dbDirty = false, _dbGen = 0, _dbChan = null, _dbReloading = false, _dbReloadBlock = null;
+const _dbReloadSubs = new Set();
+function dbOnReload(fn) { _dbReloadSubs.add(fn); return () => _dbReloadSubs.delete(fn); }
+function dbChanInit() {
+  if (_dbChan || typeof BroadcastChannel === 'undefined') return;
+  try { _dbChan = new BroadcastChannel('spotifyplus_db'); } catch { return; }
+  _dbChan.onmessage = e => { const d = e.data; if (d && d.t === 'saved' && d.from !== DB_TAB_ID) dbReloadFromIdb(); };
+}
+function _dbBusy() { return _dbDirty || !!_savePromise || !!(_dbReloadBlock && _dbReloadBlock()); }
+async function dbReloadFromIdb() {
+  if (!_db || !_SQL || _dbReloading || _dbBusy()) return false;
+  _dbReloading = true;
+  const gen = _dbGen;
+  try {
+    const saved = await idbGet(IDB_KEY);
+    if (!saved || gen !== _dbGen || _dbBusy()) return false;
+    const fresh = new _SQL.Database(new Uint8Array(saved));
+    const old = _db;
+    _db = fresh;
+    try { old.close(); } catch {}
+    _dbReloadSubs.forEach(fn => { try { fn(); } catch {} });
+    return true;
+  } catch { return false; }
+  finally { _dbReloading = false; }
 }
 
 function dbRun(sql, params = []) {
+  _dbDirty = true; _dbGen++;
   _db.run(sql, params);
 }
 
@@ -3387,7 +3480,8 @@ async function importDiscoverWeekly(addLog, opts = {}) {
         "INSERT OR IGNORE INTO tracks (spotify_uri, artist_name, title, release_title, release_type, release_date, cover_url, duration_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
         [t.uri, t.artists?.map(a => a.name).join(', ') || '?', t.name, 'Découvertes de la semaine', 'discover_weekly', today, t.album?.images?.[1]?.url || t.album?.images?.[0]?.url || null, t.duration_ms || null]
       );
-      added++;
+      // `INSERT OR IGNORE` : un titre déjà en base n'est PAS ajouté — il ne doit pas compter.
+      if (_db.getRowsModified() > 0) added++;
     } catch {}
   }
 
@@ -4033,6 +4127,10 @@ function StoreProvider({ children }) {
         if (statsRow?.last_reset_year !== curYear) {
           dbRun("UPDATE stats SET listened_this_year = 0, last_reset_year = ? WHERE id = 1", [curYear]);
         }
+        // ⚠ Sauvegardé tout de suite : non écrite, la remise à zéro se rejouait à chaque ouverture
+        // et laissait la base « sale » — ce qui bloque sa relecture après la sauvegarde d'un autre
+        // onglet (`dbReloadFromIdb`). La base vient d'être lue : rien d'un autre onglet n'est écrasé.
+        if (statsRow?.last_reset_month !== curMonth || statsRow?.last_reset_year !== curYear) saveDB().catch(() => {});
 
         // ⚠ 7.6.65 — PLUS D'IMPORT AUTOMATIQUE des Découvertes de la semaine au login
         // (demande utilisateur : « retire le forcing, on se contentera de moi qui clique »).
@@ -4479,7 +4577,7 @@ function StoreProvider({ children }) {
     if (!('BroadcastChannel' in window)) return;
     const bc = new BroadcastChannel('spotifyplus_tabs');
     bc.onmessage = e => {
-      if (e.data === 'ping') bc.postMessage('pong');      // un nouvel onglet demande — signaler notre présence
+      if (e.data === 'ping') { bc.postMessage('pong'); setOtherTab(true); }   // un nouvel onglet arrive : les DEUX affichent le bandeau
       else if (e.data === 'pong') setOtherTab(true);       // un onglet existant a répondu — nous sommes le doublon
     };
     bc.postMessage('ping');
@@ -5595,6 +5693,22 @@ function StoreProvider({ children }) {
   }, [dbReady, artistSearch, filterType, sortBy, genreFilter]);
   reloadFeedRef.current = reloadFeed;   // la capture Découvertes (poll player) lit la version à jour
 
+  // Base relue depuis IndexedDB après une sauvegarde d'un AUTRE onglet (`dbReloadFromIdb`) :
+  // on rafraîchit ce qui en est tiré. Jamais pendant un scraping (ses lignes non sauvegardées
+  // seraient perdues avec l'ancienne base).
+  React.useEffect(() => {
+    if (!dbReady) return;
+    _dbReloadBlock = () => syncStateRef.current !== 'idle';
+    const off = dbOnReload(() => {
+      setListenStats(loadListenStatsFromDB());
+      setArtists(loadArtistsFromDB());
+      reloadFeedRef.current();
+      setHistory(loadHistoryFromDB());
+      setLikedTracks(loadLikedTracksFromDB());
+    });
+    return () => { off(); _dbReloadBlock = null; };
+  }, [dbReady]);
+
   // Recharge la liste des artistes depuis la DB — utilisé par le panneau Artistes après
   // une identification / suppression d'artistes inconnus (deps [] : ne lit qu'un setter).
   const reloadArtists = React.useCallback(() => {
@@ -5743,7 +5857,7 @@ function useImmersiveLock(active) {
   }, [active]);
 }
 // Abonnement d'un hook responsive : `resize` + réveil à la sortie d'immersion.
-function _useResponsive(read, deps) {
+function useResponsiveCore(read, deps) {
   const [v, setV] = React.useState(read);
   React.useEffect(() => {
     const h = () => { if (!immersiveActive()) setV(read()); };
@@ -5776,14 +5890,14 @@ function useIsMobile(bp = 820) {
     } catch { return false; }
   };
   const get = () => typeof window !== 'undefined' && (window.innerWidth < bp || touchSmall() || recentMobileHint());
-  return _useResponsive(get, [bp]);
+  return useResponsiveCore(get, [bp]);
 }
 
 // Détecte un viewport très court (ex. fenêtre du bas en multi-fenêtres / split-screen sur tel)
 // → on n'affiche alors que la barre de contrôles (CompactPlayer)
 function useShortViewport(maxH = 500) {
   const get = () => typeof window !== 'undefined' && window.innerHeight < maxH;
-  return _useResponsive(get, [maxH]);
+  return useResponsiveCore(get, [maxH]);
 }
 
 // ── 8.9.8 — L'ONGLET ACTIF, PARTAGÉ AVEC `Shell` ─────────────────────────────────
@@ -26255,9 +26369,7 @@ const HISTOIRE_LS      = 'spotifyplus_histoire';
 const HISTOIRE_MAX     = 60;          // fiches conservées (les plus récentes en tête)
 const HISTOIRE_PHOTOS  = 4;           // photos jointes au maximum
 
-function histLoad() {
-  try { const a = JSON.parse(localStorage.getItem(HISTOIRE_LS)); return Array.isArray(a) ? a : []; } catch { return []; }
-}
+function histLoad() { return lsObjList(HISTOIRE_LS); }
 // Renvoie le booléen de `lsSet` : une fiche qui n'a PAS pu être écrite doit être signalée,
 // sinon elle s'affiche comme enregistrée et disparaît au rechargement (cf. Collection 8.1.4).
 function histSave(list) { return lsSet(HISTOIRE_LS, JSON.stringify(list.slice(0, HISTOIRE_MAX))); }
@@ -30043,7 +30155,7 @@ function mapsDayKey(iso) {
 // (Records.json — points GPS bruts, des centaines de Mo — n'est PAS supporté.)
 function parseGoogleTimeline(json) {
   const moves = [], visits = [], rawPaths = [];
-  const tsOf = (dur, k) => (dur && dur[k]) || (dur && dur[k + 'Ms'] ? new Date(+dur[k + 'Ms']).toISOString() : null);
+  const tsOf = (dur, k) => (dur && dur[k]) || (dur && dur[k + 'Ms'] ? (isoOrEmpty(+dur[k + 'Ms']) || null) : null);
 
   for (const seg of (Array.isArray(json && json.semanticSegments) ? json.semanticSegments : [])) {
     const start = seg.startTime || null, end = seg.endTime || seg.startTime || null;
@@ -30117,8 +30229,8 @@ function parseGoogleTimeline(json) {
   for (const rp of rawPaths) {
     if (rp.used) continue;
     const first = rp.pts[0], last = rp.pts[rp.pts.length - 1];
-    const start = rp.start || (first.t != null ? new Date(first.t).toISOString() : null);
-    const end = rp.end || (last.t != null ? new Date(last.t).toISOString() : null) || start;
+    const start = rp.start || (first.t != null ? (isoOrEmpty(first.t) || null) : null);
+    const end = rp.end || (last.t != null ? (isoOrEmpty(last.t) || null) : null) || start;
     if (start) moves.push({ kind:'move', mode:'other', start, end, distance_m: 0, path: rp.pts.map(p => p.ll) });
   }
 
@@ -32878,6 +32990,13 @@ const APROPOS_COLORS = { general:'#b06cf5', modules:'#8a7bf5', auth:'#5a9bff', a
 // ⚠ À TENIR À JOUR À CHAQUE COMMIT qui bumpe APP_VERSION : ajouter l'entrée en tête (même
 // `v` que APP_VERSION) et retirer la 6e. Texte pour l'utilisateur, pas le détail technique.
 const RELEASE_NOTES = [
+  { v:'13.21.277', date:'2026-12-08', title:'🛡️ Plus solide', items:[
+    'Un module qui plante n’emporte plus tout le Hub : il affiche l’erreur avec ↻ Réessayer, les autres modules restent utilisables.',
+    'Une sauvegarde abîmée (élément vide dans une liste) ne fait plus planter Alertes, To do, Histoire, IA ou TV Time : l’élément est ignoré.',
+    'Deux onglets ouverts (appli installée + Chrome) ne se déconnectent plus l’un l’autre de Spotify, et la musique écoutée dans l’un apparaît dans l’autre au lieu d’être écrasée. Les deux onglets affichent le bandeau d’avertissement.',
+    'Une requête qui ne répond plus est abandonnée au bout de 20 s (Spotify, Drive, Dropbox, pCloud) : le scraping ne reste plus figé.',
+    'Hors ligne ou réseau très lent, Actu, Bourse et Bon Plan affichent leur dernière copie au bout de 4 s.',
+  ] },
   { v:'13.21.276', date:'2026-12-07', title:'🧹 Ménage terminé', items:[
     'Le ménage unique des versions Sped Up / Slowed / Reverb / Nightcore est fait : il ne tournera plus. Les titres retirés ne reviennent pas au prochain scan.',
   ] },
@@ -32890,11 +33009,6 @@ const RELEASE_NOTES = [
   { v:'13.21.273', date:'2026-12-02', title:'🐢 Scraping : retour à deux modes', items:[
     'Le mode 🐌 Ultra lent est retiré : il reste 🐢 Lent et ⚡ Violent, tous deux limités à 100 sur 25 h glissantes.',
     'Un 429 bloque toujours le scraping jusqu’à la fin de ses 24 h, même si le compteur est repassé sous 100. Le panneau Scraping affiche maintenant ce compte à rebours.',
-  ] },
-  { v:'13.21.272', date:'2026-12-02', title:'🐌 Scraping Ultra lent, quota sur 25 h', items:[
-    'Nouveau mode 🐌 Scrapping Ultra lent (le bouton passe 🐢 → ⚡ → 🐌) : 3 s entre chaque requête, sans limite de 100. Ce que tu scrapes dans ce mode compte quand même dans les 100 des deux autres modes.',
-    'Les 100 se comptent sur 25 h glissantes : chaque scan sort du compteur 25 h après avoir été fait. Ce que tu as scrapé à 9 h est libéré le lendemain à 10 h, même si tu as scrapé l’après-midi.',
-    'Le scraping automatique attend qu’au moins 10 places se libèrent avant de repartir.',
   ] },
 ];
 
@@ -33974,6 +34088,13 @@ function actuDecode(s) {
 }
 
 // Horodatage relatif « il y a X » depuis une date ISO/RSS
+// Date quelconque (horodatage en ms, chaîne ISO…) → ISO, ou '' si elle est invalide.
+// ⚠ `new Date(x).toISOString()` LÈVE (RangeError) sur une date invalide : appelé pendant un
+// rendu sur une donnée distante (flux data/*.json, offre Epic…), il faisait tomber le module.
+function isoOrEmpty(v) {
+  const d = new Date(v);
+  return isNaN(d.getTime()) ? '' : d.toISOString();
+}
 function actuAgo(dateStr) {
   if (!dateStr) return '';
   const t = Date.parse(dateStr);
@@ -34194,7 +34315,7 @@ async function actuFetchHN() {
       title:  it.title,
       link:   it.url || `https://news.ycombinator.com/item?id=${it.id}`,
       points: it.score || 0,
-      date:   it.time ? new Date(it.time * 1000).toISOString() : null,
+      date:   it.time ? (isoOrEmpty(it.time * 1000) || null) : null,
     }));
   } catch { return []; }
 }
@@ -35531,7 +35652,7 @@ function ActuYoutubeSection() {
           {' '}Une vidéo lue ici <b>à moitié</b> ({Math.round(ACTU_SEEN_RATIO * 100)} %), <b>résumée par l'IA</b> ou cochée <b>👁</b> est comptée <b>vue</b> dans TV Time (chez le vidéaste si tu suis sa chaîne, sinon dans « {YT_UNSAVED_TITLE} ») et quitte la playlist d'attente. Re-cliquer sur ✓ la décoche.
         </div>
         <div style={{ display:'flex', justifyContent:'space-between', alignItems:'center', marginTop:8 }}>
-          <span style={{ fontSize:9, color:C.dim }}>{data && data.fetched_at ? `Mis à jour ${actuAgo(new Date(data.fetched_at).toISOString())}` : ''}</span>
+          <span style={{ fontSize:9, color:C.dim }}>{data && data.fetched_at ? `Mis à jour ${actuAgo(isoOrEmpty(data.fetched_at))}` : ''}</span>
           <button onClick={() => refresh(true)} disabled={loading}
             style={{ fontSize:10.5, color: loading ? C.dim : C.muted, background:'none', border:`1px solid ${C.border}`, borderRadius:6, padding:'3px 10px', cursor: loading ? 'default' : 'pointer' }}>
             {loading ? '↻ …' : '↻ Actualiser'}
@@ -39798,7 +39919,7 @@ function ActuPanel() {
         <ActuYoutubeSection />
       </div>
 
-      {d.fetched_at && <div style={{ fontSize:9, color:C.dim, textAlign:'center', marginTop:10 }}>Mis à jour {actuAgo(new Date(d.fetched_at).toISOString())}</div>}
+      {d.fetched_at && <div style={{ fontSize:9, color:C.dim, textAlign:'center', marginTop:10 }}>Mis à jour {actuAgo(isoOrEmpty(d.fetched_at))}</div>}
       {/* ⚠ 13.7.4 — REMONTER EN HAUT (demande utilisateur) : Actu déplié fait plusieurs
           écrans, et la barre de défilement du conteneur ne se saisit pas au doigt. Même
           composant que Collection — il retrouve seul le div scrollable de WebApp/MobileApp
@@ -40838,7 +40959,7 @@ async function cmpDealsData(force) {
 function cmpSrvDeal(x) {
   return { dealID: null, gameID: x.gameID || null, title: x.title, thumb: x.image || null,
     storeID: x.merchant, __store: x.merchant || 'Boutique', __eur: true, __url: x.link,
-    __until: x.end ? cmpUntil(new Date(x.end).toISOString()) : '',
+    __until: x.end ? cmpUntil(isoOrEmpty(x.end)) : '',
     salePrice: x.price, normalPrice: x.old != null ? x.old : x.price, savings: x.pct || 0, steamRatingPercent: x.rating || 0 };
 }
 // « 1 299,99 € » / « 19.99 » → nombre ; « gratuit » → 0 ; sinon null (miroir de `_num` du script).
@@ -41104,7 +41225,7 @@ function CmpFavBtn({ on, onClick, title }) {
 function CmpDealCard({ d, fav, onFav }) {
   const free = d.price === 0;
   const pct = d.pct || (d.old && d.price != null && d.old > d.price ? Math.round((1 - d.price / d.old) * 100) : 0);
-  const meta = [d.merchant, d.src && d.src !== d.merchant ? d.src : '', d.temp ? `🔥 ${Math.round(d.temp)}°` : '', d.end ? `jusqu'au ${cmpUntil(new Date(d.end).toISOString())}` : cmpAgo(d.date)].filter(Boolean).join(' · ');
+  const meta = [d.merchant, d.src && d.src !== d.merchant ? d.src : '', d.temp ? `🔥 ${Math.round(d.temp)}°` : '', d.end ? `jusqu'au ${cmpUntil(isoOrEmpty(d.end))}` : cmpAgo(d.date)].filter(Boolean).join(' · ');
   return (
     <a href={safeHref(d.link) || undefined} target="_blank" rel="noopener noreferrer"
       style={{ display:'flex', gap:10, alignItems:'center', padding:9, borderRadius:12, background:C.surfaceHigh, border:`1px solid ${C.border}`, textDecoration:'none', minWidth:0 }}>
@@ -45364,7 +45485,7 @@ function BullrunMacroCal() {
   const today = localDayStr();
   return (
     <BullrunSumCard title="ÉVÉNEMENTS DE LA SEMAINE" st={st} onReload={load} site={BULLRUN_SITES.macro}
-      note={d ? <>{d.n}/{d.nAll} publications retenues · {d.from}{d.from === 'dépôt' && d.at ? ` (${actuAgo(new Date(d.at).toISOString())})` : ''}</> : null}>
+      note={d ? <>{d.n}/{d.nAll} publications retenues · {d.from}{d.from === 'dépôt' && d.at ? ` (${actuAgo(isoOrEmpty(d.at))})` : ''}</> : null}>
       {d && !d.days.length && (
         <div style={{ fontSize:10.5, color:C.muted, fontStyle:'italic', padding:'2px 0' }}>
           Aucune publication majeure cette semaine ({d.nAll} événements mineurs écartés).
@@ -47950,7 +48071,12 @@ async function tvItemsPreload() {
 function tvNormalizeItems(list) {
   let changed = false;
   // Titre de la pseudo-chaîne aligné sur la constante (il a été stocké avec l'item)
-  let items = (Array.isArray(list) ? list : []).map(it => {
+  // ⚠ Une fiche qui n'est pas un objet (sauvegarde trafiquée, ancien format) est écartée :
+  // un seul `null` faisait lever `it.type` dans tout le module (ytSeenIdSet…).
+  const src = Array.isArray(list) ? list : [];
+  const objs = src.filter(it => it && typeof it === 'object' && !Array.isArray(it));
+  if (objs.length !== src.length) changed = true;
+  let items = objs.map(it => {
     if (ytIsUnsaved(it) && it.title !== YT_UNSAVED_TITLE) { changed = true; return { ...it, title: YT_UNSAVED_TITLE }; }
     return it;
   });
@@ -52895,8 +53021,7 @@ function TvTimePanel() {
 
           {/* Prochaines sorties (cache, refresh TTL 24h ou ↻ manuel) — séries (prochain
               épisode) ET films non encore sortis ; le contenu suit le filtre Films/Séries */}
-          {true && (
-            <>
+          <>
               {secTitle('upcoming', '📅', 'PROCHAINES SORTIES', upcoming.length,
                 <>
                   {premCan && (
@@ -52948,8 +53073,7 @@ function TvTimePanel() {
                       <span style={{ fontSize:9, fontFamily:'DM Mono,monospace', fontWeight:700, color: dj !== null && dj <= 1 ? TVTIME_COLOR : C.muted, flexShrink:0 }}>{when}</span>
                     );
                   })}</DeskGrid>)}
-            </>
-          )}
+          </>
 
           {/* Vus / terminés (repliés par défaut). Le 🚫 de l'en-tête, posé au même endroit que
               le ↻ des Prochaines sorties, ne garde que les séries marquées vues SANS être
@@ -53331,7 +53455,7 @@ function foodSportLabel(s) {
 // re-chercher : on ne garde que les valeurs pour 100 g, JAMAIS d'image (quota localStorage).
 // Identité = nom + marque en minuscules → ré-épingler le même produit ne le duplique pas.
 const FOOD_FAVS_KEY = 'spotifyplus_food_favs';
-function loadFoodFavs() { try { const a = JSON.parse(localStorage.getItem(FOOD_FAVS_KEY)); return Array.isArray(a) ? a : []; } catch { return []; } }
+function loadFoodFavs() { return lsObjList(FOOD_FAVS_KEY); }
 function saveFoodFavs(l) { const out = l.slice(0, 200); return lsSet(FOOD_FAVS_KEY, JSON.stringify(out)) ? out : null; }   // null = quota plein, rien écrit
 function foodFavId(r) { return `${(r && r.name) || ''}|${(r && r.brand) || ''}`.trim().toLowerCase(); }
 // Copie MINIMALE d'un résultat : de quoi reconstruire une ligne (kcal + macros /100 g),
@@ -55225,7 +55349,7 @@ function weightSort(list) {
   return [...(list || [])].sort((a, b) =>
     String(a.date || '').localeCompare(String(b.date || '')) || String(a.id || '').localeCompare(String(b.id || '')));
 }
-function loadWeights() { try { const a = JSON.parse(localStorage.getItem(WEIGHT_KEY)); return Array.isArray(a) ? weightSort(a) : []; } catch { return []; } }
+function loadWeights() { return weightSort(lsObjList(WEIGHT_KEY)); }
 function saveWeights(list) { lsSet(WEIGHT_KEY, JSON.stringify(weightSort(list).slice(-WEIGHT_MAX))); }
 // État PARTAGÉ (pattern `_coll`/`_delta`) : le journal « ⚖️ POIDS » et la « 📉 PRÉVISION »
 // sont DEUX sections montées en même temps. Chacune lisait sa copie au montage, donc une
@@ -55642,7 +55766,7 @@ const NOTE_ENC_CHECK_KEY = 'spotifyplus_notes_enc_check';   // vérificateur du 
 // fermeture d'onglet juste après la frappe ne perde rien.
 const NOTE_AUTOSAVE_MS = 700;
 const NOTE_DEC_CACHE_MAX = 400;   // borne du cache de déchiffrement (clé « id:updatedAt »)
-function loadNotes() { try { return JSON.parse(localStorage.getItem(NOTE_LS_KEY)) || []; } catch { return []; } }
+function loadNotes() { return lsObjList(NOTE_LS_KEY); }
 function saveNotes(n) { lsSet(NOTE_LS_KEY, JSON.stringify(n)); }
 function isNoteEnc(n) { return !!(n && n.locked && isVaultBlob(n.enc)); }
 function loadNoteEncCheck() { try { return JSON.parse(localStorage.getItem(NOTE_ENC_CHECK_KEY)) || null; } catch { return null; } }
@@ -56599,7 +56723,7 @@ const TODO_TAP_MS = 320;
 // 3 s (et non 450 ms comme Sport/Santé) : l'action est destructive, un appui accidentel ne doit
 // jamais l'atteindre.
 const TODO_HOLD_MS = 3000;
-function loadTodos() { try { return JSON.parse(localStorage.getItem(TODO_LS_KEY)) || []; } catch { return []; } }
+function loadTodos() { return lsObjList(TODO_LS_KEY); }
 function saveTodos(t) { lsSet(TODO_LS_KEY, JSON.stringify(t)); }
 
 // Jour courant au format 'YYYY-MM-DD' (local) — sert au reset quotidien des tâches "Quotidien".
@@ -56609,7 +56733,7 @@ function todoTodayStr() { return localDayStr(); }
 // Journal des tâches terminées (validées) — { ts, fav } — alimente les stats To do.
 // Enregistré quand une tâche est supprimée (×) ou qu'une tâche Quotidien est validée pour le jour.
 const TODO_DONE_KEY = 'spotifyplus_todos_done';
-function loadTodoDone() { try { return JSON.parse(localStorage.getItem(TODO_DONE_KEY)) || []; } catch { return []; } }
+function loadTodoDone() { return lsObjList(TODO_DONE_KEY); }
 function saveTodoDone(d) { lsSet(TODO_DONE_KEY, JSON.stringify(d)); }
 // ⚠ Renvoie l'horodatage RÉELLEMENT posé : c'est la seule clé qui permettra à une
 // restauration depuis la corbeille de retirer LA BONNE entrée du journal (`todoDoneUndo`).
@@ -57209,7 +57333,6 @@ function TodoPanel() {
   const [deskText, setDeskText] = React.useState({});
   const [, forceTick]           = React.useReducer(x => x + 1, 0);
   const bucket = TODO_BUCKETS[bucketIdx];
-  const isDaily = bucket[0] === 'daily';
   // « Activité avec Cécile » : une activité faite n'est PAS supprimée — elle reste dans la
   // liste, grisée + barrée, reléguée en bas (demande utilisateur). Réversible d'un clic sur ✓.
   const isCecile = bucket[0] === 'cecile';
@@ -57364,7 +57487,6 @@ function TodoPanel() {
   const tagDef = todoTagDef(tagOnly);
   const taggedAll = todos.filter(t => todoTagOf(t) === tagOnly).length;
   let items = todos.filter(t => t.bucket === bucket[0] && (!tagOnly || todoTagOf(t) === tagOnly));
-  const taggedElse = taggedAll - todos.filter(t => t.bucket === bucket[0] && todoTagOf(t) === tagOnly).length;
   // Compte par tag, affiché sous la liste quand aucun filtre n'est actif.
   const tagCounts = TODO_TAGS.map(g => [g, todos.filter(t => todoTagOf(t) === g.id).length]);
   // 🔔 Alertes de la rubrique (lecture seule), cf. `todoAlertBucket`.
@@ -57376,12 +57498,9 @@ function TodoPanel() {
       .map(r => ({ ...r, bucket: todoAlertBucket(r.days) }))
       .sort((a, b) => a.days - b.days);
   }, [todos, today]);
-  const bucketAlerts = tagOnly ? []
-    : alertRows.filter(r => r.bucket === bucket[0] && (view === 'all' || TODO_ALERT_SHORT.has(r.bucket)));
   const hiddenLong = view === 'short' ? alertRows.filter(r => !TODO_ALERT_SHORT.has(r.bucket)).length : 0;
   // Cécile : les activités faites descendent en bas de liste (ordre de saisie préservé sinon)
   if (isCecile) items = [...items.filter(t => !t.done), ...items.filter(t => t.done)];
-  const doneCount = isCecile ? items.filter(t => t.done).length : 0;
   const bucketData = bIdx => {
     const bk = TODO_BUCKETS[bIdx], cec = bk[0] === 'cecile';
     let its = todos.filter(t => t.bucket === bk[0] && (!tagOnly || todoTagOf(t) === tagOnly));
@@ -59643,13 +59762,15 @@ function PcCommon() {
   const d = usePassion();
   const data = pcData();
   const nA = pcName(d, 'a'), nB = pcName(d, 'b');
-  const cmpAll = pcCompare(d.profiles.a.r, d.profiles.b.r, data.all.concat(pcSeriesItems(d)));
+  // ⚠ `series` calculé UNE fois par rendu (il l'était deux fois : ici et pour `cmpSer`). Pas de
+  // useMemo sur [d] : la liste lit TV Time en direct, qui change sans que `d` change.
+  const series = pcSeriesItems(d);
+  const cmpAll = pcCompare(d.profiles.a.r, d.profiles.b.r, data.all.concat(series));
   const cmp    = React.useMemo(() => pcCompare(d.profiles.a.r, d.profiles.b.r, data.food), [d]);
   const cmpAct = React.useMemo(() => pcCompare(d.profiles.a.r, d.profiles.b.r, data.act), [d]);
   const cmpK = k => pcCompare(d.profiles.a.r, d.profiles.b.r, data.byKind[k]);
   const cmpDrink = React.useMemo(() => cmpK('b'), [d]);
   const cmpDest  = React.useMemo(() => cmpK('d'), [d]);
-  const series = pcSeriesItems(d);
   const cmpSer = pcCompare(d.profiles.a.r, d.profiles.b.r, series);
   const cmpNames = React.useMemo(() => cmpK('n'), [d]);
   const verdict = pcVerdict(cmpAll.score);
@@ -60615,7 +60736,6 @@ function PassionPanel() {
   // Ouvrir le module rend la main au propriétaire (l'autre a pu noter ici, téléphone prêté).
   React.useEffect(() => { if (d.me && d.who !== d.me) pcPut(c => ({ ...c, who: c.me })); }, [d.me]);
   const me = d.me || 'a', other = me === 'a' ? 'b' : 'a';
-  const nA = pcName(d, 'a'), nB = pcName(d, 'b');
   // Toutes les cartes = les paquets écrits + les séries vues à deux (calculées à chaque rendu).
   const series = pcSeriesItems(d);
   const every = data.all.concat(series);
@@ -64194,7 +64314,7 @@ function loadRappels() { try { return JSON.parse(localStorage.getItem(RAPPEL_LS_
 function saveRappels(v) { lsSet(RAPPEL_LS_KEY, JSON.stringify(v)); }
 function loadRappelTimes() { try { return JSON.parse(localStorage.getItem(RAPPEL_TIME_KEY)) || {}; } catch { return {}; } }
 function saveRappelTimes(v) { lsSet(RAPPEL_TIME_KEY, JSON.stringify(v)); }
-function loadRemembers() { try { return JSON.parse(localStorage.getItem(REMEMBER_CUSTOM_KEY)) || []; } catch { return []; } }
+function loadRemembers() { return lsObjList(REMEMBER_CUSTOM_KEY); }
 function saveRemembers(v) { lsSet(REMEMBER_CUSTOM_KEY, JSON.stringify(v)); }
 // « 🛡️ Mes garanties » : une SECONDE liste libre, rendue juste sous « 🔔 Mes rappels » et
 // bâtie sur exactement la même mécanique (badge, calendrier 🗓, « 📅 Dates à venir »,
@@ -64204,7 +64324,7 @@ function saveRemembers(v) { lsSet(REMEMBER_CUSTOM_KEY, JSON.stringify(v)); }
 // « custom.<id> » : deux préfixes DISTINCTS, sinon deux lignes créées dans la même
 // milliseconde pourraient partager une clé et se voler leur tâche To do.
 const GARANTIE_KEY = 'spotifyplus_garanties';           // garanties persos : [{ id, label, date, time }]
-function loadGaranties() { try { return JSON.parse(localStorage.getItem(GARANTIE_KEY)) || []; } catch { return []; } }
+function loadGaranties() { return lsObjList(GARANTIE_KEY); }
 function saveGaranties(v) { lsSet(GARANTIE_KEY, JSON.stringify(v)); }
 // « 🎂 Mes anniversaires » : TROISIÈME liste libre (13.17.1, demande utilisateur), mais la
 // seule rendue DANS une rubrique — sous les anniversaires prédéfinis de 🎂 Anniversaire, qui
@@ -64215,7 +64335,7 @@ function saveGaranties(v) { lsSet(GARANTIE_KEY, JSON.stringify(v)); }
 // plus (seul `RAPPEL_RECUR` en donne, par clé fixe), et deux comportements dans la même
 // rubrique seraient incompréhensibles.
 const ANNIV_KEY = 'spotifyplus_anniv_custom';           // anniversaires persos : [{ id, label, date, time }]
-function loadAnnivs() { try { return JSON.parse(localStorage.getItem(ANNIV_KEY)) || []; } catch { return []; } }
+function loadAnnivs() { return lsObjList(ANNIV_KEY); }
 function saveAnnivs(v) { lsSet(ANNIV_KEY, JSON.stringify(v)); }
 // Jours restants jusqu'à la date (négatif = en retard), ou null si pas de date.
 function rappelDelta(dateStr) {
@@ -69701,7 +69821,7 @@ function useIaMods() {
 // ── Historique des 10 dernières demandes ────────────────────────────────────
 const _iaHist = { subs: new Set() };
 function iaHistLoad() {
-  try { const a = JSON.parse(lsGet(IA_HIST_LS) || '[]'); return Array.isArray(a) ? a.slice(0, IA_HIST_MAX) : []; } catch { return []; }
+  return lsObjList(IA_HIST_LS).slice(0, IA_HIST_MAX);
 }
 function iaHistSave(list) {
   const next = (list || []).slice(0, IA_HIST_MAX);
@@ -71120,6 +71240,42 @@ function IaModToggle({ id, color, enabled }) {
 }
 
 // ════════════════════════════════════════════════
+// FILET D'ERREUR DE RENDU
+// ════════════════════════════════════════════════
+// ⚠ React 18 DÉMONTE TOUT l'arbre quand un rendu lève et que rien ne l'attrape : une seule
+// donnée inattendue (date invalide d'un flux, `null` dans une liste restaurée…) laissait
+// l'app entière en écran noir, sans message — et le filet d'amorçage n'y voit rien, `#boot`
+// étant déjà retiré. Ce composant (le seul en classe : React n'offre pas d'équivalent en
+// hook) borne la casse : posé autour de CHAQUE module (`key` = l'onglet ⇒ changer de module
+// repart d'un état propre) et autour de toute l'app (`root`).
+class ModuleBoundary extends React.Component {
+  constructor(props) { super(props); this.state = { err: null }; }
+  static getDerivedStateFromError(err) { return { err }; }
+  componentDidCatch(err, info) {
+    console.error('[Spotify+] Rendu interrompu' + (this.props.label ? ' (' + this.props.label + ')' : '') + ' :', err, info && info.componentStack);
+  }
+  render() {
+    const err = this.state.err;
+    if (!err) return this.props.children;
+    const msg = String((err && err.message) || err).slice(0, 300);
+    const btn = { background:'none', border:`1px solid ${C.border}`, color:C.text, borderRadius:8, padding:'7px 12px', fontSize:12, fontWeight:700, cursor:'pointer' };
+    return (
+      <div role="alert" style={{ margin: this.props.root ? '40px auto' : '14px', maxWidth:560, padding:'16px 18px', borderRadius:12,
+        background:'#2a1010', border:'1px solid #e0505066', color:C.text, fontSize:13, lineHeight:1.5 }}>
+        <div style={{ fontWeight:800, color:'#e05050', marginBottom:6 }}>
+          ⚠ {this.props.root ? 'Le Hub a rencontré une erreur.' : `Le module ${this.props.label || ''} a rencontré une erreur.`}
+        </div>
+        <div style={{ fontSize:11.5, color:C.muted, fontFamily:'DM Mono,monospace', wordBreak:'break-word', marginBottom:12 }}>{msg}</div>
+        <div style={{ display:'flex', gap:8, flexWrap:'wrap' }}>
+          {!this.props.root && <button style={btn} onClick={() => this.setState({ err: null })}>↻ Réessayer</button>}
+          <button style={btn} onClick={() => location.reload()}>⟳ Recharger la page</button>
+        </div>
+      </div>
+    );
+  }
+}
+
+// ════════════════════════════════════════════════
 // MOBILE APP
 // ════════════════════════════════════════════════
 function MobileApp() {
@@ -71250,6 +71406,7 @@ function MobileApp() {
         </div>
       )}
       <div style={{ flex:1, overflowY:'auto', minHeight:0 }}>
+        <ModuleBoundary key={tab} label={(TOGGLE_MODULES.find(m => m.mobile === tab) || {}).label || tab}>
         {tab === 'home' && <HubHome isMobile={true} onGo={selectTab} disabled={disabledMobile} />}
         {/* ⚠ 7.7.6 — Les blocs `scraping` et `ecouter` ont été SUPPRIMÉS : leur contenu est
             rendu par MusiquePanel, dans les collapses ⚙ SCRAPING et ⏳ EN ATTENTE. Les deux
@@ -71408,6 +71565,7 @@ function MobileApp() {
             <APIPanel />
           </div>
         )}
+        </ModuleBoundary>
       </div>
       <MobilePlayer />
     </div>
@@ -71554,7 +71712,7 @@ function WebApp() {
                 </div>
                 <div ref={boxRef}>
                   <DeskSlotCtx.Provider value={slot}>
-                    <DeskWidthCtx.Provider value={width}>{sec.node}</DeskWidthCtx.Provider>
+                    <DeskWidthCtx.Provider value={width}><ModuleBoundary key={view} label={cur ? cur.label : view}>{sec.node}</ModuleBoundary></DeskWidthCtx.Provider>
                   </DeskSlotCtx.Provider>
                 </div>
               </div>
@@ -71606,7 +71764,7 @@ const DESK_NAV_LS = 'spotifyplus_desk_nav';
 function DeskSidebar({ items, view, onGo, onLogout }) {
   const s = useStoreCore();
   const [pref, setPref] = React.useState(() => lsGet(DESK_NAV_LS) === 'mini');
-  const narrow = _useResponsive(() => window.innerWidth < 1100, []);
+  const narrow = useResponsiveCore(() => window.innerWidth < 1100, []);
   const mini = pref || narrow;
   const toggle = () => setPref(m => { lsSet(DESK_NAV_LS, m ? 'full' : 'mini'); return !m; });
   // L'entrée active reste visible (liste plus haute que l'écran : To do, Stats… sont en bas).
@@ -71710,7 +71868,7 @@ function Shell() {
           ⚠ Spotify+ est déjà ouvert dans un autre onglet — fermez-en un (les sauvegardes s'écraseraient mutuellement)
         </div>
       )}
-      {content}
+      <ModuleBoundary root>{content}</ModuleBoundary>
       {authState === 'connected' && <UndoToast />}
       {authState !== 'login' && <CmpAlertHost />}
     </>
@@ -71899,9 +72057,11 @@ function installButtonTips() {
 
 function App() {
   return (
-    <StoreProvider>
-      <Shell />
-    </StoreProvider>
+    <ModuleBoundary root>
+      <StoreProvider>
+        <Shell />
+      </StoreProvider>
+    </ModuleBoundary>
   );
 }
 

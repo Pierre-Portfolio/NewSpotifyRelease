@@ -6,7 +6,7 @@
 //  · clé de cache NORMALISÉE './index.html', jamais l'URL de navigation (le retour OAuth
 //    `?code=…&state=…` écrivait le code d'autorisation dans Cache Storage) ;
 //  · CACHE bumpé à chaque déploiement, VENDOR seulement quand un fichier de vendor/ change.
-const CACHE  = 'spotifyplus-v795';          // app shell — bumpé à chaque déploiement
+const CACHE  = 'spotifyplus-v796';          // app shell — bumpé à chaque déploiement
 // ⚠ À bumper UNIQUEMENT quand un fichier de vendor/ change (mise à jour de sql.js, de
 // Leaflet, des mots de Motus). Le bumper à chaque commit annulerait tout le gain.
 const VENDOR = 'spotifyplus-vendor-v5';
@@ -38,15 +38,21 @@ async function primeVendor() {
   // déploiement, alors qu'elles ne dépendent pas les unes des autres.
   const hits = await Promise.all(VENDOR_ASSETS.map(u => c.match(u)));
   const missing = VENDOR_ASSETS.filter((_, i) => !hits[i]);
-  if (missing.length) await c.addAll(missing);
+  if (missing.length) await c.addAll(missing.map(fresh));
 }
+
+// ⚠ `cache:'reload'` : `addAll` passe sinon par le cache HTTP, et GitHub Pages y laisse chaque
+// fichier 10 min (max-age=600). Un doodle.js/sport-data.js de l'ANCIENNE version pouvait
+// donc être rangé dans le cache du NOUVEAU déploiement, puis servi en cache-first jusqu'au
+// suivant. On force le réseau pour le précache.
+function fresh(u) { return new Request(u, { cache: 'reload' }); }
 
 self.addEventListener('install', e => {
   self.skipWaiting();
   // ⚠ Le vendor ne doit JAMAIS faire échouer l'install de l'app shell : une seule URL en
   // erreur ferait rejeter `addAll` en entier et le worker ne s'installerait pas du tout.
   e.waitUntil(Promise.all([
-    caches.open(CACHE).then(c => c.addAll(ASSETS)),
+    caches.open(CACHE).then(c => c.addAll(ASSETS.map(fresh))),
     primeVendor().catch(() => {}),
   ]));
 });
@@ -80,6 +86,7 @@ const SCOPE_PATH = new URL(self.registration.scope).pathname;
 // 1,5 s : au-dessus du temps de réponse habituel en Wi-Fi (l'utilisateur reçoit alors la
 // version fraîche), en dessous du seuil où l'attente devient une panne perçue.
 const SHELL_TIMEOUT_MS = 1500;
+const DATA_TIMEOUT_MS = 4000;   // data/*.json : au-delà, la dernière copie en cache est servie
 
 // Signature d'une réponse, pour reconnaître un app shell différent SANS relire 3,2 Mo :
 // l'ETag de GitHub Pages, à défaut Last-Modified. `null` = impossible à comparer.
@@ -172,15 +179,33 @@ self.addEventListener('fetch', e => {
     // et chaque ouverture ajoutait ~140 Ko au cache jusqu'au déploiement suivant.
     // ⚠ Réseau d'abord et non l'inverse : l'app lit ces fichiers en `no-store` parce qu'elle
     // veut le DERNIER relevé commité ; servir la copie de la visite précédente le retarderait.
+    // ⚠ Réseau qui TRAÎNE (lie-fi : connecté mais rien ne passe) : au bout de DATA_TIMEOUT_MS,
+    // la copie en cache est servie si elle existe ; la requête continue et rafraîchit le cache
+    // pour la fois suivante. Sans copie, on attend le réseau comme avant.
     const key = new Request(url.origin + url.pathname);
-    e.respondWith(fetch(e.request).then(res => {
+    const net = fetch(e.request).then(res => {
       if (res.ok) {
         const copy = res.clone();
         e.waitUntil(caches.open(CACHE).then(c => c.put(key, copy)).catch(() => {}));
-        return res;
       }
-      return caches.match(key).then(cached => cached || res);
-    }, err => caches.match(key).then(cached => { if (cached) return cached; throw err; })));
+      return res;
+    });
+    e.waitUntil(net.catch(() => {}));   // garde l'événement en vie pour l'écriture en cache tardive
+    e.respondWith((async () => {
+      let timer = null;
+      const slow = new Promise(r => { timer = setTimeout(() => r(null), DATA_TIMEOUT_MS); });
+      try {
+        const res = await Promise.race([net, slow]);
+        if (res && res.ok) return res;
+        const cached = await caches.match(key);
+        if (cached) return cached;
+        return res || await net;
+      } catch (err) {
+        const cached = await caches.match(key);
+        if (cached) return cached;
+        throw err;
+      } finally { clearTimeout(timer); }
+    })());
   } else if (url.origin === location.origin) {
     // Ressources locales (vendor/, icônes) : cache-first, tous caches confondus —
     // `caches.match` sans option balaie aussi bien CACHE que VENDOR.
