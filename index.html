@@ -283,7 +283,7 @@ const ESTIMATED_TOTAL = 1400;
 // major=floor(N/100), minor=floor(N/10)%10, patch=N%10 (ex. 243 → 2.4.3, 250 → 2.5.0).
 // À incrémenter manuellement à chaque commit (= git rev-list --count HEAD après le commit).
 // ⚠ Les commits automatiques de la GitHub Action (data/) gonflent aussi N — un par jour.
-const APP_VERSION = '13.21.281';
+const APP_VERSION = '13.21.282';
 
 // ════════════════════════════════════════════════
 // PKCE
@@ -3011,6 +3011,8 @@ async function initDB() {
   // `liked_count` = titres likés de l'artiste, réécrit à CHAQUE 🔀 Delta (`artistsApplyLikedCount`) ;
   // NULL = jamais rempli.
   try { _db.run("ALTER TABLE artists_scraped ADD COLUMN liked_count INTEGER"); } catch {}
+  // `monthly_listeners` = auditeurs par mois, lu par le scan (`artistMonthlyListeners`) ; NULL = inconnu.
+  try { _db.run("ALTER TABLE artists_scraped ADD COLUMN monthly_listeners INTEGER"); } catch {}
   // Ligne SANS nom (antérieure à la colonne `name`) ou introuvable : compte Spotify supprimé
   // (demande utilisateur : « tu tej »). Un artiste encore suivi revient avec son nom au
   // prochain début de boucle (`INSERT OR IGNORE` depuis /me/following).
@@ -3301,6 +3303,7 @@ function loadArtistsFromDB() {
       lastReleaseDate:  r.last_release_date ?? null,
       lastLikedAt:      r.last_liked_at ?? null,
       likedCount:       r.liked_count ?? null,
+      monthlyListeners: r.monthly_listeners ?? null,
     };
   });
 }
@@ -5050,6 +5053,25 @@ function StoreProvider({ children }) {
         _lastArtistsRefresh = t;
         try { setArtists(loadArtistsFromDB()); } catch {}
       };
+      // 👂 Auditeurs par mois, lancé APRÈS l'UPSERT de l'artiste (la ligne existe) et jamais
+      // attendu : un relais lent ne ralentit pas le scan. 3 échecs de suite ⇒ plus demandé
+      // jusqu'à la prochaine synchro. Échec ⇒ l'ancien chiffre reste.
+      let mlFails = 0;
+      const fetchMonthly = async (artist) => {
+        if (mlFails >= 3) return;
+        const n = await artistMonthlyListeners(artist.id);
+        if (n == null) {
+          if (++mlFails === 3) log('⚠ Auditeurs par mois : page Spotify illisible 3 fois de suite, plus demandés pendant cette synchro.', 'warn');
+          return;
+        }
+        mlFails = 0;
+        try { dbRun("UPDATE artists_scraped SET monthly_listeners = ? WHERE spotify_id = ?", [n, artist.id]); } catch { return; }
+        log(`👂 ${artist.name} · ${fmtCompactNum(n)} auditeur(s) par mois`, 'info');
+        // En cours de synchro, le saveDB de l'artiste suivant (ou d'endSync) suffit ; arrivé après, non.
+        if (syncStateRef.current !== 'idle') { refreshArtists(); return; }
+        saveDB().catch(() => {});
+        try { setArtists(loadArtistsFromDB()); } catch {}
+      };
       let globalArtistIndex = 0;
       // Tous les ids rendus par /me/following pendant CE passage : sert au balayage des
       // désabonnements en fin de boucle (voir plus bas). Rempli page par page, y compris
@@ -5423,6 +5445,7 @@ function StoreProvider({ children }) {
                 lastRel,
               ]
             );
+            fetchMonthly(artist);
           } else {
             log(`⚠ ${artist.name} — albums inaccessibles, date de scan non avancée`, 'warn');
             // Statut d'échec posé UNIQUEMENT si l'artiste a déjà une ligne (UPDATE) —
@@ -28787,7 +28810,7 @@ function buildBackup() {
   try { stats = dbGet("SELECT * FROM stats WHERE id = 1"); } catch {}
   try {
     artists = dbAll(
-      "SELECT spotify_id, name, last_scraped_at, scan_count, total_tracks_added, last_release_count, last_scan_status, following, last_release_date, last_liked_at, liked_count FROM artists_scraped ORDER BY last_scraped_at DESC"
+      "SELECT spotify_id, name, last_scraped_at, scan_count, total_tracks_added, last_release_count, last_scan_status, following, last_release_date, last_liked_at, liked_count, monthly_listeners FROM artists_scraped ORDER BY last_scraped_at DESC"
     );
   } catch {}
   // Musique : TOUTES les pistes (feed en attente `listened=0` + historique `listened=1`),
@@ -29355,6 +29378,7 @@ function applyBackup(data) {
     const relD = typeof a.last_release_date === 'string' ? a.last_release_date.slice(0, 10) : null;
     const likD = typeof a.last_liked_at === 'string' ? a.last_liked_at.slice(0, 10) : null;
     const likN = Number.isFinite(a.liked_count) && a.liked_count >= 0 ? Math.floor(a.liked_count) : null;
+    const audN = Number.isFinite(a.monthly_listeners) && a.monthly_listeners >= 0 ? Math.floor(a.monthly_listeners) : null;
     try {
       dbRun(
         // ⚠ `following` au MIN et non au MAX : un désabonnement est une DÉCISION, la perdre
@@ -29362,8 +29386,8 @@ function applyBackup(data) {
         // autant — un scan complet qui le revoit dans /me/following repose 1. Une sauvegarde
         // d'avant 13.4.7 n'a pas le champ ⇒ 1 ⇒ MIN() garde la valeur locale.
         // ⚠ Dates du Tri au MAX, en gardant la valeur connue (MAX(x, NULL) = NULL en SQLite).
-        `INSERT INTO artists_scraped (spotify_id, last_scraped_at, name, last_release_count, total_tracks_added, last_scan_status, scan_count, following, last_release_date, last_liked_at, liked_count)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `INSERT INTO artists_scraped (spotify_id, last_scraped_at, name, last_release_count, total_tracks_added, last_scan_status, scan_count, following, last_release_date, last_liked_at, liked_count, monthly_listeners)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(spotify_id) DO UPDATE SET
            last_scraped_at    = MAX(last_scraped_at, excluded.last_scraped_at),
            name               = COALESCE(name, excluded.name),
@@ -29377,10 +29401,11 @@ function applyBackup(data) {
            last_liked_at      = CASE WHEN excluded.last_liked_at IS NULL THEN last_liked_at
                                      WHEN last_liked_at IS NULL THEN excluded.last_liked_at
                                      ELSE MAX(last_liked_at, excluded.last_liked_at) END,
-           liked_count        = COALESCE(liked_count, excluded.liked_count)`,   // photo du dernier Delta : le local gagne
+           liked_count        = COALESCE(liked_count, excluded.liked_count),   -- photo du dernier Delta : le local gagne
+           monthly_listeners  = COALESCE(monthly_listeners, excluded.monthly_listeners)`,
         [a.spotify_id, a.last_scraped_at, a.name || null, a.last_release_count || 0,
          a.total_tracks_added || 0, a.last_scan_status || null, a.scan_count || 0,
-         a.following === 0 ? 0 : 1, relD, likD, likN]
+         a.following === 0 ? 0 : 1, relD, likD, likN, audN]
       );
       artistsRestored++;
     } catch {}
@@ -33007,6 +33032,10 @@ const APROPOS_COLORS = { general:'#b06cf5', modules:'#8a7bf5', auth:'#5a9bff', a
 // ⚠ À TENIR À JOUR À CHAQUE COMMIT qui bumpe APP_VERSION : ajouter l'entrée en tête (même
 // `v` que APP_VERSION) et retirer la 6e. Texte pour l'utilisateur, pas le détail technique.
 const RELEASE_NOTES = [
+  { v:'13.21.282', date:'2026-12-23', title:'👂 Nb auditeurs par mois', items:[
+    'Musique → 🎤 Artistes suivis → 🧹 Tri des Following : nouveau collapse 👂 Nb auditeurs par mois, du moins écouté au plus écouté, avec ⊘ pour te désabonner.',
+    'Le chiffre est lu sur la page Spotify de l’artiste quand le scraping passe sur lui, sans consommer de quota : la liste se remplit au fil des scans.',
+  ] },
   { v:'13.21.281', date:'2026-12-17', title:'📺 Prochaines sorties nettoyées', items:[
     'TV Time → Prochaines sorties : les épisodes déjà diffusés et les sorties sans date connue n’apparaissent plus. Seules les sorties datées à venir (ou du jour) restent.',
   ] },
@@ -33020,13 +33049,6 @@ const RELEASE_NOTES = [
   { v:'13.21.278', date:'2026-12-09', title:'💡 Idée de plat dans Santé', items:[
     'Santé → 🍽️ Nourriture : le bouton 💡 ouvre une idée de plat choisie par l’IA, avec sa photo, ses ingrédients et la recette à la demande (💾 à garder dans Recette).',
     'Accepte ou refuse en disant pourquoi : les propositions suivantes tiennent compte pour moitié de tes avis, pour moitié de tes notes du module Goûts.',
-  ] },
-  { v:'13.21.277', date:'2026-12-08', title:'🛡️ Plus solide', items:[
-    'Un module qui plante n’emporte plus tout le Hub : il affiche l’erreur avec ↻ Réessayer, les autres modules restent utilisables.',
-    'Une sauvegarde abîmée (élément vide dans une liste) ne fait plus planter Alertes, To do, Histoire, IA ou TV Time : l’élément est ignoré.',
-    'Deux onglets ouverts (appli installée + Chrome) ne se déconnectent plus l’un l’autre de Spotify, et la musique écoutée dans l’un apparaît dans l’autre au lieu d’être écrasée. Les deux onglets affichent le bandeau d’avertissement.',
-    'Une requête qui ne répond plus est abandonnée au bout de 20 s (Spotify, Drive, Dropbox, pCloud) : le scraping ne reste plus figé.',
-    'Hors ligne ou réseau très lent, Actu, Bourse et Bon Plan affichent leur dernière copie au bout de 4 s.',
   ] },
 ];
 
@@ -67570,6 +67592,32 @@ function fmtCompactNum(n) {
   return (n / 1e6).toFixed(1).replace('.', ',') + ' M';
 }
 
+// Auditeurs par mois : ABSENTS de l'API Spotify ⇒ lus sur la page publique de l'artiste, sans
+// CORS donc par les relais de `corsFetchText` (l'URL ne porte que l'id : aucun secret).
+// Hors quota : aucun appel à api.spotify.com. Rend null si rien de lisible, ne lève jamais.
+// ⚠ Page non documentée et non vérifiable côté agent (piège 32) : trois lectures, la plus
+// exacte d'abord — JSON en clair, JSON base64 (`#initialState`), puis le texte EN/FR (og:description),
+// arrondi : « 1.2M monthly listeners », « 1,2 M d'auditeurs mensuels ».
+function monthlyListenersParse(html) {
+  const num = t => { const m = /"monthlyListeners"\s*:\s*(\d+)/.exec(t); return m ? Number(m[1]) : null; };
+  let n = num(html);
+  if (n != null) return n;
+  const st = /<script[^>]*id="initialState"[^>]*>([^<]+)</.exec(html);
+  if (st) { try { n = num(atob(st[1].trim())); } catch {} }
+  if (n != null) return n;
+  const m = /(\d[\d.,\s]*?)\s*(K|M|B|Md)?\s*(?:d(?:['’]|&#x27;|&#39;))?\s*(?:monthly listeners?|auditeurs? (?:mensuels?|par mois))/i.exec(html.replace(/&nbsp;/g, ' '));
+  if (!m) return null;
+  const mul = { k:1e3, m:1e6, b:1e9, md:1e9 }[(m[2] || '').toLowerCase()];
+  const v = mul ? parseFloat(m[1].replace(/\s/g, '').replace(',', '.')) * mul : Number(m[1].replace(/\D/g, ''));
+  return Number.isFinite(v) ? Math.round(v) : null;
+}
+async function artistMonthlyListeners(id) {
+  try {
+    const html = await corsFetchText('https://open.spotify.com/artist/' + encodeURIComponent(id), t => monthlyListenersParse(t) != null);
+    return html ? monthlyListenersParse(html) : null;
+  } catch { return null; }
+}
+
 // « Pas encore scrapé » = premier scan JAMAIS terminé : aucun scan réussi ET date encore à la
 // sentinelle FULL_SCRAPE_FROM (ligne « légère » d'un premier scan coupé par un 429, ou ligne
 // créée par un désabonnement avant la visite). Partagé par le filtre et le badge de la ligne.
@@ -67736,6 +67784,7 @@ function ArtistsPanel() {
 // 🧹 TRI DES FOLLOWING — artistes à qui se désabonner, À LA MAIN (aucun désabonnement auto)
 //   🕰 Dernier son       : aucune sortie depuis N ans (`last_release_date`)
 //   ❤ Dernier son liké  : aucun titre liké depuis N ans (`last_liked_at`, rempli par 🔀 Delta)
+//   👂 Nb auditeurs / mois : croissant (`monthly_listeners`, rempli par le scan)
 // ⚠ `last_release_date` vient du scan (page 1 de chaque groupe = sorties les plus récentes) ou
 // de `artistLastReleaseFetch`. Sans elle, la base locale (`triLocalReleases`, MAX des
 // `release_date` de `tracks`) ne sert que de PREUVE D'ACTIVITÉ : une sortie récente en base
@@ -67952,6 +68001,11 @@ function ArtistsTriPanel({ artists, onUnfollow, canFollow, offline, reloadArtist
     .map(a => ({ a, n: a.likedCount, when: a.likedCount ? `${a.likedCount} titre${a.likedCount > 1 ? 's' : ''} liké${a.likedCount > 1 ? 's' : ''}` : 'aucun titre liké' }))
     .sort((x, y) => x.n - y.n || x.a.name.localeCompare(y.a.name, 'fr', { sensitivity:'base' })), [pool]);
 
+  // 👂 Nb auditeurs par mois : croissant, puis A→Z (rempli par le scan de chaque artiste).
+  const audRows = React.useMemo(() => pool.filter(a => a.monthlyListeners != null)
+    .map(a => ({ a, n: a.monthlyListeners, when: `${fmtCompactNum(a.monthlyListeners)} auditeur${a.monthlyListeners > 1 ? 's' : ''} par mois` }))
+    .sort((x, y) => x.n - y.n || x.a.name.localeCompare(y.a.name, 'fr', { sensitivity:'base' })), [pool]);
+
   const rowProps = { onUnfollow, canFollow, reloadArtists };
   const note = { fontSize:10, color:C.dim, fontFamily:'DM Mono,monospace', lineHeight:1.5 };
   const cnt = n => <span style={{ color:C.dim, fontWeight:400 }}>· {n}</span>;
@@ -68013,6 +68067,14 @@ function ArtistsTriPanel({ artists, onUnfollow, canFollow, offline, reloadArtist
             </div>
           )}
           <TriList rows={cntRows} empty="Aucun compte : lance une analyse 🔀 Delta." {...rowProps} />
+        </div>
+      </StatsCollapse>
+      <StatsCollapse defaultOpen={false} color="#2fc1a0" title={<span>👂 NB AUDITEURS PAR MOIS {audRows.length ? cnt(audRows.length) : null}</span>}>
+        <div style={{ display:'flex', flexDirection:'column', gap:8 }}>
+          {audRows.length > 0 && audRows.length < pool.length && (
+            <div style={note}>{pool.length - audRows.length} artiste(s) sans info : rempli au prochain scraping de chacun.</div>
+          )}
+          <TriList rows={audRows} empty="Pas encore rempli : le chiffre est lu quand le scraping passe sur l'artiste." {...rowProps} />
         </div>
       </StatsCollapse>
       <StatsCollapse defaultOpen={false} color={DELTA_COLOR} title={<span>📦 PLAYLISTS, IA & EXPORTS</span>}>
